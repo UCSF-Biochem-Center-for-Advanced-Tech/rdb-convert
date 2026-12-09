@@ -1,0 +1,19 @@
+[package]
+name = "rdb-convert"
+version = "0.1.0"
+edition = "2024"
+description = "bcl-convert-style FASTQ conversion and demultiplexing of Roche SBX simplex RDB files"
+license = "Apache-2.0"
+
+[lib]
+name = "rdb_convert"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rdb-convert"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+flate2 = "1.1.11"
