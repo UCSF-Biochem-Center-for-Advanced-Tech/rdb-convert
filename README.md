@@ -1,8 +1,11 @@
 # rdb-convert
 
 Convert and demultiplex **Roche SBX simplex runs** into **bcl-convert-style FASTQ**, for
-Illumina-style and custom libraries. Written in Rust; built by the UCSF Center for Advanced
-Technology (CAT).
+Illumina-style, native SBX simplex and custom libraries. Written in Rust; built by the UCSF
+Center for Advanced Technology (CAT).
+
+> **Simplex runs only.** rdb-convert reads each SBX read on its own. Duplex runs (SBX-D,
+> duplex consensus) are not supported; use Roche XOOS `demux` for those.
 
 ```
 rdb-convert --config run.toml        # RDB run folder in, one FASTQ per sample out
@@ -54,7 +57,8 @@ came from `bcl-convert`.
   classes it *full* or *partial*, trims it to the insert and writes
   `<Project>/<Sample>_S<n>_L<lane>_SBX_001.fastq.gz`.
 - Built-in structures for TruSeq (dual/single), Nextera and TruSeq small RNA; custom
-  structures in one line of template text.
+  structures, including the native SBX simplex layout (sample id on each side of the insert),
+  in one line of template text.
 - Reads from either end (`strands = "both"`), with output turned to the library's strand.
 - Index orientation (as written or reverse-complemented in the sheet) found automatically
   from the reads.
@@ -243,8 +247,18 @@ A read structure: the elements of a molecule in the order they are read, as a te
 | `[i5:N]`, `[i7:N]` | An index of N bases (4-24); `[i5:*]` takes the project's index length |
 | `[ins]` | The insert: what is written to the FASTQ. Exactly one |
 
-Elements before `[ins]` are the 5' side (found in narrow windows from the read start);
-the first element after `[ins]` must be the 3' adapter (searched along the insert).
+Elements before `[ins]` are the 5' side (found in narrow windows from the read start). After
+`[ins]` comes the 3' adapter (searched along the insert), optionally preceded by indexes that
+sit directly against the insert; those are placed back from the adapter. Examples:
+
+```
+[lead:0-10] {P5} [i5:10] {TruSeqR1} [ins] {TruSeqR2} [i7:10] {P7rc}?   # Illumina dual index
+[lead:0-10] {Start} [i5:12] [ins] [i7:12] {End}?                       # native SBX simplex
+```
+
+For a native SBX simplex library, define the start and end adapters in `[constants]` and
+give each sample's sample id as `i5` (start side) and `i7` (end side, as it appears in the
+read).
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -393,8 +407,10 @@ Details in [`docs/design.md`](docs/design.md); RDB format notes in
 
 ## Limitations
 
-- **Simplex only.** SBX-D duplex consensus and native SBX duplex runs stay on Roche XOOS
-  `demux`.
+- **Simplex runs only.** Duplex runs (SBX-D, duplex consensus) are not supported; use Roche
+  XOOS `demux`.
+- **Native SBX simplex libraries** are supported by the template language (tested on
+  synthetic reads) but not yet validated on a real run.
 - **No UMI or cell-barcode extraction yet** (`[umi:N]`, `[cb:N]` in templates are planned).
   Cell barcodes and UMIs stay in the insert, where downstream tools find them.
 - Combinatorial sheets (samples sharing an index) need reads that reach both indexes;

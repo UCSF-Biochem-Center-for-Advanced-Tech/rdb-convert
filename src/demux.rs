@@ -312,16 +312,31 @@ fn parse_three(t: &Template, read: &[u8], start: usize, min_overlap: usize) -> T
         full: false,
         ..Default::default()
     };
-    let Some(Element::Fixed { alts, .. }) = t.three.first() else {
+    let Some((p, pre)) = t.three_anchor() else {
         th.full = true; // no 3' element: nothing to tell full from partial
         return th;
     };
+    let Element::Fixed { alts, .. } = &t.three[p] else {
+        unreachable!("three_anchor points at a constant")
+    };
+    // The 3' adapter starts at `a`: indexes between the insert and it (`pre` bases, native
+    // SBX sample ids) end there, and the insert ends where they begin.
+    let place = |th: &mut Three, a: usize| {
+        let mut pos = a.saturating_sub(pre).max(start);
+        th.insert_end = pos;
+        for e in &t.three[..p] {
+            if let Element::Index { slot, len: n } = e {
+                th.idx[slot_ix(*slot)] = Some(pos..(pos + n).min(a.max(pos)));
+                pos += n;
+            }
+        }
+    };
     // 1. The 3' adapter itself, anywhere after the insert start.
     if let Some((h, alt)) = find_alts(alts, read, start, len) {
-        th.insert_end = h.start;
+        place(&mut th, h.start);
         th.full = true;
         th.alt = Some(alt);
-        walk_after(t, read, h.end, &mut th);
+        walk_after(t, p, read, h.end, &mut th);
         return th;
     }
     // 2. A prefix of it at the very end of the read.
@@ -335,26 +350,28 @@ fn parse_three(t: &Template, read: &[u8], start: usize, min_overlap: usize) -> T
         }
     }
     if let Some((k, alt)) = best {
-        th.insert_end = len - k;
+        place(&mut th, len - k);
         th.full = true;
         th.alt = Some(alt);
         return th;
     }
     // 3. A later constant (adapter damaged beyond recognition): work back from it.
-    let mut before = alt_len(alts);
-    for (p, e) in t.three.iter().enumerate().skip(1) {
+    let mut after_anchor = alt_len(alts); // bases from the adapter's start to this element
+    for (q, e) in t.three.iter().enumerate().skip(p + 1) {
         match e {
-            Element::Index { len: n, .. } => before += n,
+            Element::Index { len: n, .. } => after_anchor += n,
             Element::Fixed { alts: later, .. } => {
                 if let Some((h, _)) = find_alts(later, read, start, len) {
                     th.full = true;
-                    th.insert_end = h.start.saturating_sub(before).max(start);
-                    if let Some(Element::Index { slot, len: n }) = t.three.get(p - 1) {
+                    place(&mut th, h.start.saturating_sub(after_anchor));
+                    if let Some(Element::Index { slot, len: n }) = t.three.get(q - 1)
+                        && q - 1 > p
+                    {
                         th.idx[slot_ix(*slot)] = Some(h.start.saturating_sub(*n)..h.start);
                     }
                     return th;
                 }
-                before += alt_len(later);
+                after_anchor += alt_len(later);
             }
             _ => {}
         }
@@ -362,11 +379,11 @@ fn parse_three(t: &Template, read: &[u8], start: usize, min_overlap: usize) -> T
     th
 }
 
-/// Read the 3' elements after the adapter (indexes between constants).
-fn walk_after(t: &Template, read: &[u8], mut cur: usize, th: &mut Three) {
+/// Read the 3' elements after the adapter at `three[p]` (indexes between constants).
+fn walk_after(t: &Template, p: usize, read: &[u8], mut cur: usize, th: &mut Three) {
     let len = read.len();
     let mut pending: Option<(usize, usize)> = None;
-    for e in t.three.iter().skip(1) {
+    for e in t.three.iter().skip(p + 1) {
         match e {
             Element::Index { slot, len: n } => pending = Some((slot_ix(*slot), *n)),
             Element::Fixed { alts, .. } => {
@@ -956,7 +973,10 @@ impl DemuxStats {
                 && let (Some(want), Some(alt), Some(Element::Fixed { alts, .. })) = (
                     &d.samples[si].adapter_3p,
                     c.alt,
-                    d.structures[c.structure.unwrap()].template.three.first(),
+                    {
+                        let t = &d.structures[c.structure.unwrap()].template;
+                        t.three_anchor().map(|(p, _)| &t.three[p])
+                    },
                 )
             {
                 if alts[alt as usize].name == *want {
@@ -1102,6 +1122,58 @@ mod tests {
         // Forward reads are unaffected.
         let c = both.classify(format!("CAACAA{molecule}").as_bytes());
         assert!(!c.reverse && c.full);
+    }
+
+    /// Native SBX simplex layout: start adapter, sample id, insert, sample id, end adapter, with
+    /// no constant between the ids and the insert. Sequences here are made up.
+    #[test]
+    fn index_right_after_the_insert() {
+        let text = r#"
+[run]
+[constants]
+Start = "GCTATGCGTACCAGTACTGCAGTC"
+End = "CTGACGTAGCATCGGATCAGTCAG"
+[structures.Native]
+template = "[lead:0-10] {Start} [i5:12] [ins] [i7:12] {End}?"
+strands = "both"
+[projects.P]
+structure = "Native"
+samples = [
+  { id = "A", i5 = "ACGTTGCAAGTC", i7 = "GATCCATGGTCA" },
+  { id = "B", i5 = "TTGACCGTAGGA", i7 = "CAGTTCAGCTTG" },
+]
+"#;
+        let dm = Demuxer::new(Design::parse(text, Path::new("native.toml")).unwrap());
+        const START: &str = "GCTATGCGTACCAGTACTGCAGTC";
+        const END: &str = "CTGACGTAGCATCGGATCAGTCAG";
+        let molecule = format!("{START}ACGTTGCAAGTC{INSERT}GATCCATGGTCA{END}");
+        let id = |c: &Call| dm.design.samples[c.sample.unwrap()].id.clone();
+        // Full: both ids read, insert exact.
+        let read = format!("CAACAA{molecule}");
+        let c = dm.classify(read.as_bytes());
+        assert_eq!((c.reason, c.full), (Reason::Assigned, true));
+        assert_eq!(id(&c), "A");
+        assert_eq!(c.used, [true, true]);
+        assert_eq!(&read[c.insert.clone()], INSERT);
+        // Only the start of the end adapter at the read end: still full, id placed back from it.
+        let read = format!("CAACAA{START}ACGTTGCAAGTC{INSERT}GATCCATGGTCA{}", &END[..8]);
+        let c = dm.classify(read.as_bytes());
+        assert!(c.full && c.used == [true, true]);
+        assert_eq!(&read[c.insert.clone()], INSERT);
+        // Partial: stops in the insert, assigned on the first id.
+        let read = format!("CAACAA{START}ACGTTGCAAGTC{}", &INSERT[..30]);
+        let c = dm.classify(read.as_bytes());
+        assert_eq!((c.reason, c.full), (Reason::Assigned, false));
+        assert_eq!(c.used, [true, false]);
+        // Read from the other end.
+        let read = format!("CAACAA{}", rc(&molecule));
+        let c = dm.classify(read.as_bytes());
+        assert_eq!((c.reason, c.full, c.reverse), (Reason::Assigned, true, true));
+        assert_eq!(id(&c), "A");
+        assert_eq!(&read[c.insert.clone()], rc(INSERT));
+        // Ids of two samples: conflict.
+        let read = format!("CAACAA{START}ACGTTGCAAGTC{INSERT}CAGTTCAGCTTG{END}");
+        assert_eq!(dm.classify(read.as_bytes()).reason, Reason::IndexConflict);
     }
 
     #[test]

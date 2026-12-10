@@ -88,6 +88,21 @@ pub struct Template {
 }
 
 impl Template {
+    /// The 3' adapter: position in `three` of the first constant after the insert, and the
+    /// total length of the indexes between the insert and it (native SBX reads carry a sample
+    /// id right after the insert: `[ins] [i7:12] {End}`).
+    pub fn three_anchor(&self) -> Option<(usize, usize)> {
+        let mut before = 0;
+        for (p, e) in self.three.iter().enumerate() {
+            match e {
+                Element::Fixed { .. } => return Some((p, before)),
+                Element::Index { len, .. } => before += len,
+                _ => return None,
+            }
+        }
+        None
+    }
+
     pub fn slots(&self) -> Vec<(Slot, usize)> {
         self.five
             .iter()
@@ -246,11 +261,13 @@ impl Template {
             }
         }
         ensure!(anchored, "the 5' side needs at least one required constant");
-        // 3' side: must start with a constant (it marks where the insert ends).
-        if let Some(first) = self.three.first() {
+        // 3' side: a constant (the 3' adapter) marks where the insert ends; indexes may sit
+        // between the insert and it, placed back from it.
+        if !self.three.is_empty() {
             ensure!(
-                matches!(first, Element::Fixed { .. }),
-                "the element right after [ins] must be a constant (the 3' adapter)"
+                self.three_anchor().is_some(),
+                "after [ins], a constant (the 3' adapter) must come, possibly after indexes \
+                 (e.g. [ins] {{R2}} [i7:10] {{P7rc}} or [ins] [i7:12] {{End}})"
             );
         }
         Ok(())
@@ -457,7 +474,12 @@ mod tests {
         let c = consts();
         assert!(Template::parse("{P5} [i5:8] {LiuR1}", &c, ErrorRates::default()).is_err()); // no insert
         assert!(Template::parse("[i5:8] {P5} [ins]", &c, ErrorRates::default()).is_err()); // unanchored index
-        assert!(Template::parse("{P5} [ins] [i7:8] {P7rc}", &c, ErrorRates::default()).is_err()); // 3' starts with index
+        // An index right after the insert is placed back from the constant after it (native
+        // SBX sample ids); without such a constant it cannot be placed.
+        let t = Template::parse("{P5} [i5:8] [ins] [i7:8] {P7rc}", &c, ErrorRates::default()).unwrap();
+        assert_eq!(t.three_anchor(), Some((1, 8)));
+        assert!(t.reversed().is_ok());
+        assert!(Template::parse("{P5} [ins] [i7:8]", &c, ErrorRates::default()).is_err());
         assert!(Template::parse("{P5} {Nope} [ins]", &c, ErrorRates::default()).is_err());
         assert!(Template::parse("{P5~2} [i5:8] {LiuR1} [ins]", &c, ErrorRates::default()).is_ok());
     }
