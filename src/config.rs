@@ -71,9 +71,13 @@ pub enum IndexRequired {
     /// Every index the sample has must be read and match.
     #[serde(alias = "both")]
     All,
-    /// All that were read must match; one is enough if it identifies the sample on its own.
+    /// One index that identifies the sample on its own is enough (or all of them, if none
+    /// does alone); an index read that matches no sample is ignored, one that matches another
+    /// sample makes it a conflict.
     #[default]
     Unique,
+    /// As `unique`, but every index that was read must match (0.3 behaviour).
+    UniqueStrict,
     /// Only i5 is used.
     I5,
     /// Only i7 is used.

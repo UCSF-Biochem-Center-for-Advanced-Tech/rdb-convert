@@ -306,8 +306,10 @@ fn push_record(
     qual: &[u8],
 ) {
     raw.push(b'@');
-    raw.extend_from_slice(prefix.as_bytes());
-    raw.push(b':');
+    if !prefix.is_empty() {
+        raw.extend_from_slice(prefix.as_bytes());
+        raw.push(b':');
+    }
     raw.extend_from_slice(id);
     if !comment.is_empty() {
         raw.push(b' ');
@@ -353,7 +355,6 @@ fn demux_chunk(
     sc: &mut DemuxScratch,
     stats: &mut DemuxStats,
 ) -> Result<(u64, u64)> {
-    let d = &plan.dm.design;
     let (mut written, mut short) = (0u64, 0u64);
     for r in sc.raws.iter_mut() {
         r.clear();
@@ -365,82 +366,94 @@ fn demux_chunk(
         sc.qual.clear();
         r.append_sequence(&mut sc.seq);
         r.append_qualities(&mut sc.qual);
-        let call = plan.dm.classify(&sc.seq);
-        stats.count(d, &call, sc.seq.len());
-        let id = r.id();
-        let Some(si) = call.sample else {
-            if sc.seq.len() < min_length {
-                stats.undetermined_too_short += 1;
-                short += 1;
-                continue;
-            }
-            push_record(&mut sc.raws[0], prefix, &id, b"", &sc.seq, &sc.qual);
-            sc.counts[0].0 += 1;
-            sc.counts[0].1 += sc.seq.len() as u64;
-            stats.undetermined_written += 1;
-            written += 1;
-            continue;
-        };
-        let s = &d.samples[si];
-        let ss = &mut stats.samples[si];
-        let keep = if plan.trim {
-            call.insert.clone()
-        } else {
-            0..sc.seq.len()
-        };
-        if keep.len() < plan.min_trimmed {
-            ss.too_short += 1;
-            short += 1;
-            continue;
-        }
-        let bin = if call.full {
-            plan.bin_main[si]
-        } else {
-            match s.partial_reads {
-                PartialReads::Include => plan.bin_main[si],
-                PartialReads::Separate => plan.bin_partial[si].expect("partial bin"),
-                PartialReads::Exclude => {
-                    ss.partial_not_written += 1;
-                    continue;
-                }
-            }
-        };
-        // Reads from the other end are turned to the template's strand (unless as_read).
-        let flip = call.reverse && d.structures[s.structure].reverse_reads == ReverseReads::Revcomp;
-        // bcl-convert style comment: 1:N:0:{i7}+{i5} (observed), one index alone if only one.
-        sc.comment.clear();
-        sc.comment.extend_from_slice(b"1:N:0:");
-        let obs = |out: &mut Vec<u8>, k: usize| match call.idx[k].clone() {
-            Some(r) if flip => push_revcomp(out, &sc.seq[r]),
-            Some(r) => out.extend_from_slice(&sc.seq[r]),
-            None => out.push(b'N'),
-        };
-        match (s.index[1].is_some(), s.index[0].is_some()) {
-            (true, true) => {
-                obs(&mut sc.comment, 1);
-                sc.comment.push(b'+');
-                obs(&mut sc.comment, 0);
-            }
-            (true, false) => obs(&mut sc.comment, 1),
-            _ => obs(&mut sc.comment, 0),
-        }
-        let (seq, qual) = if flip {
-            sc.rseq.clear();
-            sc.rqual.clear();
-            push_revcomp(&mut sc.rseq, &sc.seq[keep.clone()]);
-            sc.rqual.extend(sc.qual[keep.clone()].iter().rev());
-            (&sc.rseq[..], &sc.rqual[..])
-        } else {
-            (&sc.seq[keep.clone()], &sc.qual[keep.clone()])
-        };
-        push_record(&mut sc.raws[bin], prefix, &id, &sc.comment, seq, qual);
-        sc.counts[bin].0 += 1;
-        sc.counts[bin].1 += keep.len() as u64;
-        ss.written += 1;
-        ss.written_bases += keep.len() as u64;
-        written += 1;
+        let (w, sh) = demux_read(plan, prefix, &r.id(), min_length, sc, stats);
+        written += w;
+        short += sh;
     }
     Ok((written, short))
+}
+
+/// Classify one read already in `sc.seq` / `sc.qual` and append it to its bin.
+/// Returns (written, too_short) as 0/1.
+fn demux_read(
+    plan: &DemuxPlan,
+    prefix: &str,
+    id: &[u8],
+    min_length: usize,
+    sc: &mut DemuxScratch,
+    stats: &mut DemuxStats,
+) -> (u64, u64) {
+    let d = &plan.dm.design;
+    let call = plan.dm.classify(&sc.seq);
+    stats.count(d, &call, sc.seq.len());
+    let Some(si) = call.sample else {
+        if sc.seq.len() < min_length {
+            stats.undetermined_too_short += 1;
+            return (0, 1);
+        }
+        push_record(&mut sc.raws[0], prefix, id, b"", &sc.seq, &sc.qual);
+        sc.counts[0].0 += 1;
+        sc.counts[0].1 += sc.seq.len() as u64;
+        stats.undetermined_written += 1;
+        return (1, 0);
+    };
+    let s = &d.samples[si];
+    let ss = &mut stats.samples[si];
+    let keep = if plan.trim {
+        call.insert.clone()
+    } else {
+        0..sc.seq.len()
+    };
+    if keep.len() < plan.min_trimmed {
+        ss.too_short += 1;
+        return (0, 1);
+    }
+    let bin = if call.full {
+        plan.bin_main[si]
+    } else {
+        match s.partial_reads {
+            PartialReads::Include => plan.bin_main[si],
+            PartialReads::Separate => plan.bin_partial[si].expect("partial bin"),
+            PartialReads::Exclude => {
+                ss.partial_not_written += 1;
+                return (0, 0);
+            }
+        }
+    };
+    // Reads from the other end are turned to the template's strand (unless as_read).
+    let flip = call.reverse && d.structures[s.structure].reverse_reads == ReverseReads::Revcomp;
+    // bcl-convert style comment: 1:N:0:{i7}+{i5} (observed), one index alone if only one.
+    sc.comment.clear();
+    sc.comment.extend_from_slice(b"1:N:0:");
+    let obs = |out: &mut Vec<u8>, k: usize| match call.idx[k].clone() {
+        Some(r) if flip => push_revcomp(out, &sc.seq[r]),
+        Some(r) => out.extend_from_slice(&sc.seq[r]),
+        None => out.push(b'N'),
+    };
+    match (s.index[1].is_some(), s.index[0].is_some()) {
+        (true, true) => {
+            obs(&mut sc.comment, 1);
+            sc.comment.push(b'+');
+            obs(&mut sc.comment, 0);
+        }
+        (true, false) => obs(&mut sc.comment, 1),
+        _ => obs(&mut sc.comment, 0),
+    }
+    let (seq, qual) = if flip {
+        sc.rseq.clear();
+        sc.rqual.clear();
+        push_revcomp(&mut sc.rseq, &sc.seq[keep.clone()]);
+        sc.rqual.extend(sc.qual[keep.clone()].iter().rev());
+        (&sc.rseq[..], &sc.rqual[..])
+    } else {
+        (&sc.seq[keep.clone()], &sc.qual[keep.clone()])
+    };
+    push_record(&mut sc.raws[bin], prefix, id, &sc.comment, seq, qual);
+    sc.counts[bin].0 += 1;
+    sc.counts[bin].1 += keep.len() as u64;
+    ss.written += 1;
+    ss.written_bases += keep.len() as u64;
+    (1, 0)
 }
 
 fn format_chunk(
@@ -1527,4 +1540,337 @@ pub fn write_demux_reports(
 
     std::fs::write(rep.join("rdb-convert.toml"), &d.text)?;
     Ok(())
+}
+
+/// A batch of raw FASTQ records, packed: names, sequences and qualities back to back.
+struct FqBatch {
+    file: usize,
+    seq_no: u32,
+    data: Vec<u8>,
+    /// Per record: end of name, end of sequence, end of qualities (offsets into `data`).
+    recs: Vec<(u32, u32, u32)>,
+}
+
+/// A demultiplexed batch: per target, compressed bytes and counts.
+struct FqDone {
+    file: usize,
+    seq_no: u32,
+    pieces: Vec<(usize, Vec<u8>, u64, u64)>,
+    stats: InputStats,
+    demux: DemuxStats,
+}
+
+/// Read one FASTQ into batches. Returns the number of batches sent.
+fn read_fastq_batches(
+    input: &RdbInput,
+    file: usize,
+    max_reads: Option<u64>,
+    jobs: &Sender<FqBatch>,
+    abort: &AtomicBool,
+) -> Result<u32> {
+    use std::io::BufRead;
+    let path = &input.path;
+    let f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut rd: Box<dyn BufRead> = if path.extension().is_some_and(|e| e == "gz") {
+        Box::new(std::io::BufReader::with_capacity(
+            4 << 20,
+            flate2::read::MultiGzDecoder::new(std::io::BufReader::with_capacity(4 << 20, f)),
+        ))
+    } else {
+        Box::new(std::io::BufReader::with_capacity(4 << 20, f))
+    };
+    let limit = max_reads.unwrap_or(u64::MAX);
+    let mut reads = 0u64;
+    let mut seq_no = 0u32;
+    let mut plus = Vec::new();
+    loop {
+        let mut b = FqBatch {
+            file,
+            seq_no,
+            data: Vec::with_capacity(CHUNK_READS * 600),
+            recs: Vec::with_capacity(CHUNK_READS),
+        };
+        while b.recs.len() < CHUNK_READS && reads < limit {
+            let start = b.data.len();
+            if rd.read_until(b'\n', &mut b.data)? == 0 {
+                break;
+            }
+            let trim = |d: &mut Vec<u8>, from: usize| {
+                while d.len() > from && matches!(d.last(), Some(b'\n' | b'\r')) {
+                    d.pop();
+                }
+            };
+            trim(&mut b.data, start);
+            ensure!(
+                b.data.get(start) == Some(&b'@'),
+                "{}: malformed FASTQ record after {reads} reads",
+                path.display()
+            );
+            // Name: first word without '@'.
+            let end = b.data[start..]
+                .iter()
+                .position(|c| c.is_ascii_whitespace())
+                .map_or(b.data.len(), |p| start + p);
+            b.data.truncate(end);
+            b.data.remove(start);
+            let name_end = b.data.len();
+            rd.read_until(b'\n', &mut b.data)?;
+            trim(&mut b.data, name_end);
+            b.data[name_end..].make_ascii_uppercase();
+            let seq_end = b.data.len();
+            plus.clear();
+            rd.read_until(b'\n', &mut plus)?;
+            rd.read_until(b'\n', &mut b.data)?;
+            trim(&mut b.data, seq_end);
+            let qual_end = b.data.len();
+            ensure!(
+                qual_end - seq_end == seq_end - name_end,
+                "{}: sequence and quality lengths differ after {reads} reads",
+                path.display()
+            );
+            b.recs.push((name_end as u32, seq_end as u32, qual_end as u32));
+            reads += 1;
+        }
+        if b.recs.is_empty() {
+            break;
+        }
+        let full = b.recs.len() == CHUNK_READS;
+        if jobs.send(b).is_err() || abort.load(Ordering::Relaxed) {
+            bail!("stopped");
+        }
+        seq_no += 1;
+        if !full || reads >= limit {
+            break;
+        }
+    }
+    Ok(seq_no)
+}
+
+fn demux_fastq_batch(
+    plan: &DemuxPlan,
+    b: &FqBatch,
+    min_length: usize,
+    comp: &mut Option<BgzfCompressor>,
+    sc: &mut DemuxScratch,
+) -> Result<FqDone> {
+    let mut demux = DemuxStats::new(&plan.dm.design);
+    let mut stats = InputStats::default();
+    for r in sc.raws.iter_mut() {
+        r.clear();
+    }
+    sc.counts.iter_mut().for_each(|c| *c = (0, 0));
+    let mut start = 0usize;
+    for &(ne, se, qe) in &b.recs {
+        let (ne, se, qe) = (ne as usize, se as usize, qe as usize);
+        sc.seq.clear();
+        sc.seq.extend_from_slice(&b.data[ne..se]);
+        sc.qual.clear();
+        sc.qual.extend_from_slice(&b.data[se..qe]);
+        let (w, s) = demux_read(plan, "", &b.data[start..ne], min_length, sc, &mut demux);
+        stats.reads += 1;
+        stats.written += w;
+        stats.too_short += s;
+        start = qe;
+    }
+    let group = plan.group_of[b.file];
+    let mut pieces = Vec::new();
+    for (bin, raw) in sc.raws.iter().enumerate() {
+        if raw.is_empty() {
+            continue;
+        }
+        let bytes = match comp.as_mut() {
+            Some(c) => {
+                let mut out = Vec::with_capacity(raw.len() / 3);
+                c.compress(raw, &mut out)?;
+                out
+            }
+            None => raw.clone(),
+        };
+        pieces.push((bin * plan.n_groups + group, bytes, sc.counts[bin].0, sc.counts[bin].1));
+    }
+    Ok(FqDone {
+        file: b.file,
+        seq_no: b.seq_no,
+        pieces,
+        stats,
+        demux,
+    })
+}
+
+/// Demultiplex raw SBX FASTQ files (e.g. `PrimaryAnalysis_*.fastq.gz`). Gzip streams are
+/// sequential, so one reader thread per file cuts it into batches; a shared pool of workers
+/// demultiplexes and compresses them; a collector writes each file's output, in batch order,
+/// to per-target part files, which are joined in input order at the end. The output does not
+/// depend on the thread count.
+pub fn convert_fastq(
+    inputs: &[RdbInput],
+    out_dir: &Path,
+    opts: &Options,
+    dm: &Demuxer,
+) -> Result<Outcome> {
+    let (mut targets, plan) = make_demux_targets(dm, inputs, out_dir, opts)?;
+    let n_targets = targets.len();
+    let parts_dir = out_dir.join(".rdb-convert-parts");
+    std::fs::create_dir_all(&parts_dir)?;
+    let abort = AtomicBool::new(false);
+    let next_file = AtomicUsize::new(0);
+    let n_readers = opts.threads.readers.clamp(1, inputs.len().max(1));
+    let n_workers = opts.threads.workers.max(1);
+    let (job_tx, job_rx) = bounded::<FqBatch>(n_workers * 2);
+    let (done_tx, done_rx) = bounded::<FqDone>(n_workers * 2);
+    // Batches per file, once its reader is finished.
+    let totals: Vec<std::sync::Mutex<Option<u32>>> =
+        inputs.iter().map(|_| std::sync::Mutex::new(None)).collect();
+    type Parts = Vec<Option<(BufWriter<File>, std::path::PathBuf, u64, u64)>>;
+    type Closed = Vec<(usize, std::path::PathBuf, u64, u64)>;
+
+    let (results, collected) = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for _ in 0..n_readers {
+            let job_tx = job_tx.clone();
+            let (abort, next_file, totals) = (&abort, &next_file, &totals);
+            handles.push(scope.spawn(move || -> Result<()> {
+                loop {
+                    let i = next_file.fetch_add(1, Ordering::Relaxed);
+                    if i >= inputs.len() {
+                        return Ok(());
+                    }
+                    let n = read_fastq_batches(&inputs[i], i, opts.max_reads, &job_tx, abort)
+                        .with_context(|| format!("{}", inputs[i].path.display()))
+                        .inspect_err(|_| abort.store(true, Ordering::Relaxed))?;
+                    *totals[i].lock().unwrap() = Some(n);
+                }
+            }));
+        }
+        drop(job_tx);
+        for _ in 0..n_workers {
+            let (job_rx, done_tx, abort, plan) = (job_rx.clone(), done_tx.clone(), &abort, &plan);
+            handles.push(scope.spawn(move || -> Result<()> {
+                let mut comp = if opts.level > 0 {
+                    Some(BgzfCompressor::new(opts.level)?)
+                } else {
+                    None
+                };
+                let mut sc = DemuxScratch {
+                    raws: vec![Vec::new(); plan.n_bins],
+                    counts: vec![(0, 0); plan.n_bins],
+                    seq: Vec::new(),
+                    qual: Vec::new(),
+                    comment: Vec::new(),
+                    rseq: Vec::new(),
+                    rqual: Vec::new(),
+                };
+                for b in job_rx.iter() {
+                    let d = demux_fastq_batch(plan, &b, opts.min_length, &mut comp, &mut sc)
+                        .inspect_err(|_| abort.store(true, Ordering::Relaxed))?;
+                    if done_tx.send(d).is_err() {
+                        return Ok(());
+                    }
+                }
+                Ok(())
+            }));
+        }
+        drop(job_rx);
+        drop(done_tx);
+        // Collector: per file, write batches in order to that file's part files.
+        let collected = (|| -> Result<(Vec<InputStats>, DemuxStats, Vec<Closed>)> {
+            let mut stats = vec![InputStats::default(); inputs.len()];
+            let mut demux = DemuxStats::new(&dm.design);
+            let mut parts: Vec<Parts> = (0..inputs.len())
+                .map(|_| (0..n_targets).map(|_| None).collect())
+                .collect();
+            let mut next = vec![0u32; inputs.len()];
+            let mut closed: Vec<Vec<(usize, std::path::PathBuf, u64, u64)>> =
+                vec![Vec::new(); inputs.len()];
+            let mut pending: BTreeMap<(usize, u32), FqDone> = BTreeMap::new();
+            for d in done_rx.iter() {
+                let f = d.file;
+                pending.insert((f, d.seq_no), d);
+                while let Some(d) = pending.remove(&(f, next[f])) {
+                    next[f] += 1;
+                    let s = &mut stats[f];
+                    s.reads += d.stats.reads;
+                    s.written += d.stats.written;
+                    s.too_short += d.stats.too_short;
+                    demux.merge(&d.demux);
+                    for (t, bytes, reads, bases) in d.pieces {
+                        if parts[f][t].is_none() {
+                            let p = parts_dir.join(format!("{t:05}_{f:06}.part"));
+                            let w = BufWriter::with_capacity(1 << 20, File::create(&p)?);
+                            parts[f][t] = Some((w, p, 0, 0));
+                        }
+                        let (w, _, r, b) = parts[f][t].as_mut().unwrap();
+                        w.write_all(&bytes)?;
+                        *r += reads;
+                        *b += bases;
+                    }
+                }
+                // A finished file: close its part files (keeps open files few).
+                if *totals[f].lock().unwrap() == Some(next[f]) {
+                    for slot in parts[f].iter_mut().flatten() {
+                        slot.0.flush()?;
+                    }
+                    closed[f] = std::mem::take(&mut parts[f])
+                        .into_iter()
+                        .enumerate()
+                        .filter_map(|(t, x)| x.map(|(_, p, r, b)| (t, p, r, b)))
+                        .collect();
+                }
+            }
+            for (f, n) in next.iter().enumerate() {
+                let total = *totals[f].lock().unwrap();
+                ensure!(
+                    total == Some(*n) && pending.is_empty(),
+                    "stopped before every input was read"
+                );
+                stats[f].blocks = 1;
+                for (t, slot) in std::mem::take(&mut parts[f]).into_iter().enumerate() {
+                    if let Some((mut w, p, r, b)) = slot {
+                        w.flush()?;
+                        closed[f].push((t, p, r, b));
+                    }
+                }
+                closed[f].sort_by_key(|x| x.0);
+            }
+            Ok((stats, demux, closed))
+        })()
+        .inspect_err(|_| abort.store(true, Ordering::Relaxed));
+        let results: Vec<Result<()>> = handles
+            .into_iter()
+            .map(|h| h.join().expect("thread panicked"))
+            .collect();
+        (results, collected)
+    });
+    for r in results {
+        r?;
+    }
+    let (stats, total, parts) = collected?;
+    // Join parts in input order.
+    for file_parts in parts {
+        for (t, p, r, b) in file_parts {
+            {
+                let tg = &mut targets[t];
+                let mut f = File::open(&p)?;
+                std::io::copy(&mut f, &mut tg.out)
+                    .with_context(|| format!("writing {}", tg.file_name))?;
+                std::fs::remove_file(&p)?;
+                tg.reads += r;
+                tg.bases += b;
+            }
+        }
+    }
+    for tg in &mut targets {
+        if opts.level > 0 {
+            tg.out.write_all(&EOF_BLOCK)?;
+        }
+        tg.out.flush()?;
+    }
+    std::fs::remove_dir(&parts_dir).ok();
+    Ok(Outcome {
+        targets,
+        inputs: stats,
+        target_of: vec![0; inputs.len()],
+        first_header: None,
+        demux: Some(total),
+    })
 }

@@ -5,12 +5,12 @@ use std::time::Instant;
 
 use rdb_convert::config::{Design, slot_ix};
 use rdb_convert::convert::{
-    Layout, Options, RunInfo, Threads, convert, prepare_output, write_demux_reports, write_reports,
+    Layout, Options, RunInfo, Threads, convert, convert_fastq, prepare_output, write_demux_reports, write_reports,
 };
 use rdb_convert::demux::Demuxer;
 use rdb_convert::rdb::{PLACEHOLDER_FIELDS, run_name_fields};
 use rdb_convert::rdb::RdbReader;
-use rdb_convert::run::{Naming, RdbInput, discover, read_summary};
+use rdb_convert::run::{Naming, RdbInput, discover, is_fastq, read_summary};
 
 /// Convert a Roche SBX simplex run (RDB files) to FASTQ, bcl-convert style.
 ///
@@ -205,7 +205,15 @@ fn main() -> Result<()> {
         opts.threads.workers,
         opts.threads.writers
     );
-    let outcome = convert(&inputs, &output_dir, &opts, demuxer.as_ref())?;
+    let fastq_input = is_fastq(&inputs[0].path);
+    let outcome = if fastq_input {
+        let dm = demuxer
+            .as_ref()
+            .context("raw FASTQ inputs are only demultiplexed: give --config")?;
+        convert_fastq(&inputs, &output_dir, &opts, dm)?
+    } else {
+        convert(&inputs, &output_dir, &opts, demuxer.as_ref())?
+    };
     let info = RunInfo {
         command: std::env::args().collect::<Vec<_>>().join(" "),
         lane_source,
@@ -265,6 +273,28 @@ fn sample_reads(inputs: &[RdbInput], n: usize) -> Result<Vec<Vec<u8>>> {
     let quota = n.div_ceil(files);
     let mut reads = Vec::with_capacity(n);
     for input in inputs.iter().take(files) {
+        if is_fastq(&input.path) {
+            use std::io::BufRead;
+            let f = std::fs::File::open(&input.path)?;
+            let mut rd: Box<dyn BufRead> = if input.path.extension().is_some_and(|e| e == "gz") {
+                Box::new(std::io::BufReader::new(flate2::read::MultiGzDecoder::new(f)))
+            } else {
+                Box::new(std::io::BufReader::new(f))
+            };
+            let mut line = String::new();
+            let mut got = 0;
+            for n in 0usize.. {
+                line.clear();
+                if got >= quota || rd.read_line(&mut line)? == 0 {
+                    break;
+                }
+                if n % 4 == 1 {
+                    reads.push(line.trim_end().to_ascii_uppercase().into_bytes());
+                    got += 1;
+                }
+            }
+            continue;
+        }
         let mut r = RdbReader::open(&input.path)?;
         let mut got = 0;
         while got < quota {

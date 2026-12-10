@@ -1,6 +1,6 @@
 //! Finding a run's RDB files, its lane, and naming output files.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use std::path::{Path, PathBuf};
 
 /// One input RDB and where it sits in the run.
@@ -20,16 +20,36 @@ fn device_of(path: &Path) -> Option<u32> {
 }
 
 fn chunk_of(path: &Path) -> Option<u32> {
-    let stem = path.file_stem()?.to_str()?;
+    let name = path.file_name()?.to_str()?;
+    let stem = name.split('.').next()?;
     stem.rsplit('_').next()?.parse().ok()
+}
+
+/// A raw FASTQ input (`.fastq`, `.fq`, optionally `.gz`) rather than an RDB.
+pub fn is_fastq(path: &Path) -> bool {
+    let n = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let n = n.strip_suffix(".gz").unwrap_or(&n);
+    n.ends_with(".fastq") || n.ends_with(".fq")
 }
 
 impl RdbInput {
     pub fn from_path(path: PathBuf) -> Result<Self> {
-        let device = device_of(&path)
-            .with_context(|| format!("{}: not inside a device_N folder", path.display()))?;
-        let chunk = chunk_of(&path)
-            .with_context(|| format!("{}: name does not end in _NNNNNN.rdb", path.display()))?;
+        // Raw FASTQs may sit outside a device_N folder (device 0) and be named freely.
+        let fastq = is_fastq(&path);
+        let device = match device_of(&path) {
+            Some(d) => d,
+            None if fastq => 0,
+            None => bail!("{}: not inside a device_N folder", path.display()),
+        };
+        let chunk = match chunk_of(&path) {
+            Some(c) => c,
+            None if fastq => 0,
+            None => bail!("{}: name does not end in _NNNNNN.rdb", path.display()),
+        };
         Ok(Self {
             path,
             device,
@@ -65,13 +85,23 @@ pub fn discover(inputs: &[PathBuf]) -> Result<(Vec<RdbInput>, Option<PathBuf>)> 
                     }
                 }
             }
+            if files.is_empty() {
+                // Raw FASTQs: PrimaryAnalysis_*.fastq[.gz] anywhere up to 3 levels down
+                // (e.g. device_N/out/).
+                collect_fastqs(input, 3, &mut files)?;
+            }
         } else {
             files.push(RdbInput::from_path(input.clone())?);
         }
     }
     if files.is_empty() {
-        bail!("no PrimaryAnalysis_*.rdb files found");
+        bail!("no PrimaryAnalysis_*.rdb or PrimaryAnalysis_*.fastq[.gz] files found");
     }
+    let n_fastq = files.iter().filter(|f| is_fastq(&f.path)).count();
+    ensure!(
+        n_fastq == 0 || n_fastq == files.len(),
+        "inputs mix RDB and FASTQ files"
+    );
     files.sort_by_key(|f| (f.chunk, f.device, f.path.clone()));
     files.dedup_by(|a, b| a.path == b.path);
     let run_dir = files[0]
@@ -81,6 +111,24 @@ pub fn discover(inputs: &[PathBuf]) -> Result<(Vec<RdbInput>, Option<PathBuf>)> 
         .and_then(|c| c.parent())
         .map(Path::to_path_buf);
     Ok((files, run_dir))
+}
+
+fn collect_fastqs(dir: &Path, depth: u32, out: &mut Vec<RdbInput>) -> Result<()> {
+    for e in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+        let p = e?.path();
+        if p.is_dir() {
+            if depth > 0 {
+                collect_fastqs(&p, depth - 1, out)?;
+            }
+        } else if is_fastq(&p)
+            && p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("PrimaryAnalysis_"))
+        {
+            out.push(RdbInput::from_path(p)?);
+        }
+    }
+    Ok(())
 }
 
 /// What the run's `*.summary.json` says about the sensor module.

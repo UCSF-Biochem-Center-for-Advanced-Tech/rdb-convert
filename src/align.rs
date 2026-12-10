@@ -104,10 +104,13 @@ impl Pattern {
         }
     }
 
-    /// Leftmost match with at most `k` edits in `text`: the first place the distance drops to
-    /// `k` or below, followed to its local minimum.
+    /// Leftmost match with at most `k` edits in `text`: from the first place the distance
+    /// drops to `k` or below, the lowest distance within the following `k + 1` positions (an
+    /// insertion in the read holds the distance level for a base before it falls again, so a
+    /// plain local minimum would end the match early).
     pub fn find(&self, text: &[u8], k: u32) -> Option<Hit> {
         let mut best: Option<(usize, u32)> = None;
+        let reach = k as usize + 1;
         Self::scan(
             &self.fwd,
             self.m,
@@ -121,9 +124,9 @@ impl Pattern {
                 None => true,
                 Some((_, bd)) if d < bd => {
                     best = Some((j, d));
-                    true
+                    d > 0
                 }
-                Some(_) => false,
+                Some((bj, _)) => j - bj < reach,
             },
         );
         let (j, d) = best?;
@@ -222,6 +225,18 @@ pub fn revcomp(s: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn find_does_not_stop_at_a_plateau() {
+        // Adapter with an extra base inserted 5 bases before its end, then the index.
+        let p = Pattern::new(b"AGATCGGAAGAGCGTCGTGTAGGGAAAGAGTGT");
+        let read = b"TTTTTTTTTTAGATCGGAAGAGCGTCGTGTAGGGAAAGAGGTGTAGCAGGACAG";
+        let h = p.find(read, 5).unwrap();
+        // Ending 2 bases early ties with the true end (both 1 edit); the index search widens
+        // slots by 2 for exactly this. Stopping at the first end within 5 edits did not.
+        assert_eq!(h.edits, 1);
+        assert!((42..=44).contains(&h.end), "end {}", h.end);
+    }
 
     const P5: &[u8] = b"AATGATACGGCGACCACCGAGATCTACAC";
 

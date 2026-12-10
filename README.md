@@ -37,6 +37,7 @@ instruments. Reusing code from `sbx10x` (CAT's own) is fine.
 rdb-convert --config run.toml --check          # validate and show resolved indexes
 rdb-convert --config run.toml                  # input/output from [run], or give them here
 rdb-convert --config run.toml -o OUT --max-reads 200000 RUN_FOLDER   # quick test
+rdb-convert --config run.toml -o OUT RAW_FASTQ_FOLDER   # raw PrimaryAnalysis_*.fastq.gz
 ```
 
 Output: `<Project>/<Sample_ID>_S<n>_L<lane>_SBX_001.fastq.gz` per sample (insert only, with the
@@ -94,7 +95,7 @@ Key settings (see the example for the rest):
 | `reverse_reads` | structure | for reads from the other end: `revcomp` (default, written on the template's strand, header indexes too) or `as_read` |
 | `i5_orientation`, `i7_orientation` | project | how the sheet writes each index relative to the read: `as_written`, `revcomp`, or `auto` (decided from the first `--orientation-reads` reads, default 200k: needs 100+ matching reads and 5x the other way, else stops and asks; the decision and counts go to `Reports/index_orientation.tsv`) |
 | `index_mismatches` | project | edits allowed per index (default 1) |
-| `index_required` | project | `unique` (default: every index read must match; one suffices if it identifies the sample alone), `all`, `i5`, `i7` |
+| `index_required` | project | `unique` (default: one index that identifies the sample alone is enough; an index matching no sample is ignored, one matching another sample is a conflict), `unique_strict` (every index read must match), `all`, `i5`, `i7` |
 | `partial_reads` | run, project | `include` (default), `exclude` (counted only), `separate` (`<Project>/partial/`) |
 | `min_trimmed_length`, `trim` | run | drop assigned reads shorter than this after trimming; `trim = false` keeps whole reads |
 
