@@ -1,150 +1,409 @@
 # rdb-convert
 
-Simplex demultiplexer for Illumina-style and custom libraries sequenced on Roche SBX,
-built by the UCSF CAT core. Written in Rust.
-
-## Scope
-
-- **In scope:** simplex reads only. Library routing (which library type a read belongs to),
-  sample demultiplexing by i5 and/or i7, adapter trimming, and per-project / per-sample output.
-- **Input:** the run's RDB files (`capture/device_*/main/PrimaryAnalysis_*.rdb`), read directly.
-- **Out of scope:** SBX-D duplex consensus and native SBX duplex runs. Those stay on Roche XOOS
-  `demux` (`/mnt/analysis/software_shared/roche/containers/xoos-demux_1.2.0.sif`).
-
-## Licensing note
-
-Implemented clean-room from documentation and observed read structures. Do not copy or translate
-code from Roche XOOS: XOOS is under the XOOS Public License, which limits use to data from Roche
-instruments. Reusing code from `sbx10x` (CAT's own) is fine.
-
-## Status
-
-- RDB decoding: done. Format notes in `docs/rdb-format.md`.
-- Conversion without a sample sheet: done. Every read goes to
-  `Undetermined_S0_L{lane}_SBX_001.fastq.gz`, as bcl-convert does with no sample sheet.
-- Version 0.3.0; see `CHANGELOG.md`.
-- Demultiplexing: a run TOML (`--config`) gives read structures, projects
-  and samples. Reads are matched to a structure, indexes read between constants (tolerating
-  SBX insertions/deletions), assigned, classed full or partial, and trimmed to the insert.
-  Reads from either end (`strands = "both"`), automatic index orientation, built-in
-  structures, and `sheet2toml` for BCL Convert sample sheets.
-  Example: `docs/examples/20261123_SEQ1022_Q1_R3.rdb-convert.toml`. Future: UMIs and cell
-  barcodes (`[umi:N]`, `[cb:N]` in templates).
-
-## Demultiplexing
+Convert and demultiplex **Roche SBX simplex runs** into **bcl-convert-style FASTQ**, for
+Illumina-style and custom libraries. Written in Rust; built by the UCSF Center for Advanced
+Technology (CAT).
 
 ```
-rdb-convert --config run.toml --check          # validate and show resolved indexes
-rdb-convert --config run.toml                  # input/output from [run], or give them here
-rdb-convert --config run.toml -o OUT --max-reads 200000 RUN_FOLDER   # quick test
-rdb-convert --config run.toml -o OUT RAW_FASTQ_FOLDER   # raw PrimaryAnalysis_*.fastq.gz
+rdb-convert --config run.toml        # RDB run folder in, one FASTQ per sample out
 ```
 
-Output: `<Project>/<Sample_ID>_S<n>_L<lane>_SBX_001.fastq.gz` per sample (insert only; the read
-id ends in `:full` or `:partial`, so aligners keep it in the read name; the observed indexes
-follow as a bcl-convert-style `1:N:0:<i7>+<i5>` comment, `N` for one not reached), untrimmed
-`Undetermined_S0_...` for the rest, and in `Reports/`: `Demultiplex_Stats.csv` (bcl-convert
-columns), `demux_samples.tsv` (full/partial, index mismatches, which index assigned the read,
-3' adapter agreement, mean insert, reads from the other end), `undetermined.tsv` (why reads were not assigned),
-`structures.tsv` (reads per structure, full/partial, lead-length histogram), `read_lengths.tsv`
-(1 bp length histograms per sample: raw and trimmed, full and partial, plus Undetermined raw;
-counts every classified read before length filters; zero-count lengths omitted), and a copy of the
-config.
+- [The problem](#the-problem)
+- [What it does](#what-it-does)
+- [Install](#install)
+- [Quick start](#quick-start)
+- [Command-line reference](#command-line-reference)
+- [Output](#output)
+- [The run TOML](#the-run-toml)
+- [Example](#example)
+- [How reads are assigned](#how-reads-are-assigned)
+- [Performance and validation](#performance-and-validation)
+- [Limitations](#limitations)
+- [Licensing](#licensing)
 
-From BCL Convert sample sheets (v1 `[Data]` or v2 `[BCLConvert_Data]`), build the run TOML.
-Give each sheet with its built-in structure; several sheets (e.g. one per library type) make
-one TOML:
+## The problem
+
+Many libraries sequenced on Roche SBX were built for Illumina: TruSeq, Nextera, small RNA,
+10x Genomics, custom amplicons, often several kinds pooled in one run and indexed with the
+same i5/i7 barcodes the core uses on its NovaSeq. To sort such a run by sample you need to
+find the indexes in each read, but SBX reads differ from Illumina reads in ways that break the
+usual tools:
+
+- **One read covers the whole molecule.** There are no separate index reads. The i5, the
+  insert and the i7 are all in the same read, between adapter sequences.
+- **Reads can start from either end.** Depending on the library conversion, molecules are
+  read from the P5 end, the P7 end, or both.
+- **Errors cluster at the start of the read.** The first ~80 bases, where the first adapter
+  and index sit, carry many errors, including insertions and deletions.
+- **Not every read reaches the far end.** A read that stops inside the insert (*partial*)
+  only carries the first index.
+
+Roche's XOOS `demux` is built around native SBX adapter designs. It can be bent to some
+Illumina libraries with custom designs, but has no single-index simplex design, no
+P5-first design and no per-sample 3' adapters, and its output is not what Illumina pipelines
+expect. rdb-convert reads the run's RDB files directly, describes each library type with a
+short read-structure template, and writes output that drops into existing pipelines as if it
+came from `bcl-convert`.
+
+## What it does
+
+- Reads the SBX run's binary RDB files (or raw `PrimaryAnalysis_*.fastq.gz`).
+- Without a config: converts every read to one FASTQ, like `bcl-convert` without a sample
+  sheet.
+- With a run TOML: finds each read's structure, reads its indexes, assigns it to a sample,
+  classes it *full* or *partial*, trims it to the insert and writes
+  `<Project>/<Sample>_S<n>_L<lane>_SBX_001.fastq.gz`.
+- Built-in structures for TruSeq (dual/single), Nextera and TruSeq small RNA; custom
+  structures in one line of template text.
+- Reads from either end (`strands = "both"`), with output turned to the library's strand.
+- Index orientation (as written or reverse-complemented in the sheet) found automatically
+  from the reads.
+- `sheet2toml` turns BCL Convert sample sheets into a run TOML.
+- bcl-convert-style `Reports/` plus detailed demultiplexing reports: why reads were not
+  assigned, full/partial counts, 1 bp read-length histograms.
+- Fast and deterministic: about 20 million reads/s on a 256-core host; output is
+  byte-identical whatever the thread count.
+
+## Install
+
+Needs Rust 1.88 or newer (edition 2024).
+
+```
+git clone git@github.com:UCSF-Biochem-Center-for-Advanced-Tech/rdb-convert.git
+cd rdb-convert
+cargo build --release
+# binaries: target/release/rdb-convert, target/release/sheet2toml
+```
+
+## Quick start
+
+**1. From BCL Convert sample sheets to a run TOML.** Give each sheet with the built-in
+structure of its libraries; several sheets (e.g. one per library type) make one TOML.
 
 ```
 sheet2toml rna.csv=TruSeq_dual mirna.csv=TruSeq_smallRNA \
-  --run-input RUN_FOLDER --run-output OUT_FOLDER -o run.toml
-rdb-convert --config run.toml
+  --run-input /data/sbx/RUN_FOLDER --run-output /data/fastq/RUN_FOLDER -o run.toml
 ```
 
-- Projects come from `Sample_Project` and must not repeat across sheets; repeated lane rows
-  are merged; Sample_IDs are made file-name safe (the original kept as `name`).
-- `--structure NAME` sets the structure for sheets that name none; `--structure PROJECT=NAME`
-  sets one project. Without any, the structure is guessed from the indexes and `AdapterRead1`
-  and marked `# guessed: check`.
-- Index orientations are `auto`. A project with too few reads in the sample to tell gets
-  `as_written` with a warning (and a note in `Reports/index_orientation.tsv`).
-- The TOML is checked to load before it is written (e.g. a dual-index structure for an i7-only
-  sheet is refused). With every structure and both run paths given, it runs as written.
+**2. Check it.** Shows each project's structure and the indexes as they will be searched
+for in the reads (deciding `auto` orientations from the run, if it is there).
 
-Built-in structures, usable by name without a `[structures]` entry; `[i5:*]`/`[i7:*]` take the
-project's index lengths. Named by adapter family, so DNA and RNA kits and Illumina single- and
-paired-end libraries share them (an SBX read spans the whole molecule):
+```
+rdb-convert --config run.toml --check
+```
+
+**3. Test on a few reads, then run.**
+
+```
+rdb-convert --config run.toml -o /tmp/test --max-reads 200000   # quick test
+rdb-convert --config run.toml                                    # whole run
+```
+
+Other inputs:
+
+```
+rdb-convert -o OUT RUN_FOLDER                          # no demultiplexing: all reads to Undetermined
+rdb-convert --config run.toml -o OUT RAW_FASTQ_FOLDER  # raw PrimaryAnalysis_*.fastq.gz instead of RDB
+```
+
+## Command-line reference
+
+### `rdb-convert [OPTIONS] [INPUTS]...`
+
+`INPUTS`: a run folder (the one holding `capture/` and `*.summary.json`), individual
+`PrimaryAnalysis_*.rdb` files, or raw `PrimaryAnalysis_*.fastq[.gz]` files or a folder of them
+(raw FASTQ needs `--config`). With `--config`, defaults to the TOML's `run.input`.
+
+| Option | Default | Effect |
+|---|---|---|
+| `-c, --config FILE` | | Run TOML (structures, projects, samples): demultiplex. Without it, every read goes to `Undetermined_S0_…` |
+| `-o, --output-dir DIR` | `run.output` | Output folder; must be empty unless `--force` |
+| `--check` | | Check the config, print what it resolves to, and stop. Reads a sample of the run to decide `auto` orientations if the run is there |
+| `--orientation-reads N` | 200000 | Reads sampled from the start of the run to decide `auto` index orientations |
+| `--force` | | Write into a non-empty output folder, replacing files of the same name |
+| `--lane N` | from `*.summary.json` | Lane number in file names |
+| `--split-by-device` | | One file per device (GPU): `…_L001_D01_SBX_001.fastq.gz` |
+| `--illumina-names` | | Name files `_R1_` like bcl-convert instead of `_SBX_` |
+| `--min-length N` | 0 | Drop unassigned (Undetermined) reads shorter than N bases (XOOS uses 50); assigned reads use `min_trimmed_length` in the TOML |
+| `--max-reads N` | | Read at most N reads from each input file (quick tests) |
+| `--gzip-level N` | 1 | Compression 1-9; 0 writes plain `.fastq` |
+| `-t, --threads N` | all cores | Worker threads (classify, format, compress) |
+| `--reader-threads N` | 16 | Threads reading input files, each on a different file |
+| `--writer-threads N` | 8 | Threads writing output files |
+| `--per-rdb` | | Debugging: one FASTQ per input RDB |
+| `-V, --version`, `-h, --help` | | |
+
+### `sheet2toml [OPTIONS] SHEETS...`
+
+Builds a run TOML from BCL Convert sample sheets (v1 `[Data]` or v2 `[BCLConvert_Data]`).
+
+| Argument / option | Effect |
+|---|---|
+| `SHEET` or `SHEET=STRUCTURE` | A sample sheet, optionally with the built-in structure of all its projects. Projects must not repeat across sheets |
+| `-s, --structure NAME` | Structure for projects whose sheet names none |
+| `-s, --structure PROJECT=NAME` | Structure for one project (repeatable; overrides the sheet's) |
+| `--run-input DIR` | `[run] input` |
+| `--run-output DIR` | `[run] output` |
+| `-o, --output FILE` | Write here instead of standard output (refuses to overwrite) |
+
+- Projects come from `Sample_Project`; repeated lane rows are merged; Sample_IDs are made
+  file-name safe (the original kept as `name`).
+- With no structure given, one is guessed from the indexes and `AdapterRead1` and marked
+  `# guessed: check`.
+- Index orientations are written as `auto`.
+- The TOML is checked to load before it is written. With every structure and both run paths
+  given, it runs as written.
+
+## Output
+
+```
+OUT/
+  Smith_RNA/
+    Liver_1_S1_L001_SBX_001.fastq.gz
+    Liver_2_S2_L001_SBX_001.fastq.gz
+  Lee_Amplicons/
+    Guide_A_S4_L001_SBX_001.fastq.gz
+    partial/Guide_A_S4_L001_SBX_001.fastq.gz      # only with partial_reads = "separate"
+  Undetermined_S0_L001_SBX_001.fastq.gz           # unassigned reads, untrimmed
+  Reports/
+    Demultiplex_Stats.csv     bcl-convert columns
+    fastq_list.csv            bcl-convert columns
+    demux_samples.tsv         per sample: reads, full/partial, written, index mismatches,
+                              which index assigned the read, 3' adapter seen, mean insert
+    undetermined.tsv          unassigned reads by reason
+    structures.tsv            reads per structure, full/partial, lead-length histogram
+    read_lengths.tsv          1 bp length histograms: raw and trimmed, full and partial
+    index_orientation.tsv     how `auto` orientations were decided
+    rdb_inputs.tsv            each input file: device, chunk, reads
+    rdb_convert_info.tsv      run, software versions, lane and its source, options
+    rdb-convert.toml          copy of the config
+```
+
+File names follow bcl-convert (`{Sample}_S{n}_L{lane:03}_…_001.fastq.gz`) with `SBX` where
+Illumina has `R1`, so they are not mistaken for Illumina data while sample, S number and lane
+parse the usual way (`--illumina-names` gives `R1`). Files are BGZF (block gzip): any gzip
+reader works and `samtools fqidx` can index them.
+
+**Read names.** Roche's read id, with `:full` or `:partial` added to demultiplexed reads, and
+the observed indexes as a bcl-convert-style comment (`N` for an index the read did not reach):
+
+```
+@20261123:SEQ1022:Q1:R3:0:01kvQm:full 1:N:0:GTCACGGGTG+TGTTATCGTT
+@20261123:SEQ1022:Q1:R3:0:00000W:partial 1:N:0:N+TGTTATCGTT
+```
+
+The class is part of the id (before the space), so aligners keep it in the BAM read name.
+*Full*: the read reaches the 3' adapter, so the whole insert is present. *Partial*: it stops
+inside the insert and was assigned on the index at the start of the read alone. With raw
+FASTQ input, the original first word of the name is kept and the same suffix added.
+
+## The run TOML
+
+One TOML per run, with four sections. Generate it with `sheet2toml`, or write it by hand.
+
+### `[run]`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `input` | | Run folder (or give it on the command line) |
+| `output` | | Output folder (or `-o`) |
+| `lane` | from `*.summary.json` | Lane number in file names |
+| `min_trimmed_length` | 0 | Drop assigned reads shorter than this after trimming |
+| `trim` | `true` | `false` writes whole reads instead of the insert |
+| `partial_reads` | `"include"` | `include` (with the full reads), `exclude` (counted, not written), `separate` (`<Project>/partial/`) |
+| `min_adapter_overlap` | 6 | Bases of the 3' adapter needed at the end of a read to call it full |
+
+### `[constants]`
+
+Named adapter sequences used in templates, `NAME = "ACGT…"` (6-64 bases). Built in:
+
+| Name | Sequence |
+|---|---|
+| `P5` | `AATGATACGGCGACCACCGAGATCTACAC` |
+| `P7rc` | `ATCTCGTATGCCGTCTTCTGCTTG` |
+| `TruSeqR1` | `ACACTCTTTCCCTACACGACGCTCTTCCGATCT` |
+| `TruSeqR2` | `AGATCGGAAGAGCACACGTCTGAACTCCAGTCAC` |
+| `TruSeq_P5R1` | `AATGATACGGCGACCACCGAGATCTACACTCTTTCCCTACACGACGCTCTTCCGATCT` |
+| `NexteraR1` | `TCGTCGGCAGCGTCAGATGTGTATAAGAGACAG` |
+| `Nextera_3p` | `CTGTCTCTTATACACATCTCCGAGCCCACGAGAC` |
+| `SmallRNA_5p` | `GTTCAGAGTTCTACAGTCCGACGATC` |
+| `SmallRNA_R2` | `TGGAATTCTCGGGTGCCAAGGAACTCCAGTCAC` |
+
+### `[structures.NAME]`
+
+A read structure: the elements of a molecule in the order they are read, as a template.
+
+| Element | Meaning |
+|---|---|
+| `[lead:A-B]` | A to B bases of anything before the first constant (SBX reads start with a short runway). First element only |
+| `{NAME}` | A constant; edits allowed from the error rates below |
+| `{NAME~K}` | A constant with exactly K edits allowed |
+| `{NAME}?` | An optional constant (a read may end before it) |
+| `({A}\|{B})` | One of several constants (e.g. libraries with different 3' adapters) |
+| `[i5:N]`, `[i7:N]` | An index of N bases (4-24); `[i5:*]` takes the project's index length |
+| `[ins]` | The insert: what is written to the FASTQ. Exactly one |
+
+Elements before `[ins]` are the 5' side (found in narrow windows from the read start);
+the first element after `[ins]` must be the 3' adapter (searched along the insert).
+
+| Key | Default | Meaning |
+|---|---|---|
+| `template` | | The template; may be left out to change only the settings of a built-in |
+| `strands` | `"forward"` | `forward`: reads start at the template's first element. `both`: molecules may also be read from the other end (the template reversed, constants reverse-complemented) |
+| `reverse_reads` | `"revcomp"` | Reads from the other end are written on the template's strand (`revcomp`) or as read (`as_read`) |
+| `error_rate_5p` | 0.3 | Edits allowed in 5' constants, as a share of their length |
+| `error_rate_3p` | 0.15 | Edits allowed in 3' constants |
+| `min_adapter_overlap` | `[run]` value | Per structure |
+
+Built-in structures, usable by name without a `[structures]` entry (a `[structures.NAME]`
+entry with the same name replaces one, or without `template` only changes its settings).
+Named by adapter family, so DNA and RNA kits and Illumina single- and paired-end libraries
+share them:
 
 | Name | Template | Kits |
 |---|---|---|
-| `TruSeq_dual` | `[lead:0-10] {P5} [i5:*] {TruSeqR1} [ins] {TruSeqR2} [i7:*] {P7rc}?` | TruSeq DNA/RNA UD, xGen UDI |
+| `TruSeq_dual` | `[lead:0-10] {P5} [i5:*] {TruSeqR1} [ins] {TruSeqR2} [i7:*] {P7rc}?` | TruSeq DNA/RNA UD, xGen UDI, 10x 3' / Multiome GEX |
 | `TruSeq_single` | `[lead:0-10] {TruSeq_P5R1} [ins] {TruSeqR2} [i7:*] {P7rc}?` | TruSeq LT (i7 only) |
 | `Nextera_dual` | `[lead:0-10] {P5} [i5:*] {NexteraR1} [ins] {Nextera_3p} [i7:*] {P7rc}?` | Nextera XT, Illumina DNA Prep, Illumina Stranded mRNA/Total RNA |
 | `TruSeq_smallRNA` | `[lead:0-10] {P5} {SmallRNA_5p} [ins] {SmallRNA_R2} [i7:*] {P7rc}?` | TruSeq Small RNA |
 
-A `[structures.NAME]` entry with the same name replaces a built-in (or, without `template`,
-only changes its settings, e.g. `strands = "both"`).
+### `[projects.NAME]`
 
-Key settings (see the example for the rest):
+A project (output folder) and its samples. All samples of a project share one structure.
 
-| Setting | Where | Meaning |
+| Key | Default | Meaning |
 |---|---|---|
-| `template` | structure | read structure, e.g. `[lead:0-10] {P5} [i5:10] {TruSeqR1} [ins] ({TruSeqR2}\|{SmallRNA_R2}) [i7:10] {P7rc}?` |
-| `error_rate_5p` / `error_rate_3p` | structure | edits allowed in constants, share of length (default 0.3 / 0.15); `{NAME~K}` sets one. Constants are landmarks: when one required 5' constant is not found, the indexes are placed from the other (which must then match within two thirds of its allowance) |
-| `min_adapter_overlap` | run, structure | adapter bases needed at the read end to call it full (default 6) |
-| `strands` | structure | `forward` (default): reads start at the template's first element. `both`: molecules may be read from either end; the reversed template (order reversed, constants reverse-complemented, lead kept first) is matched too |
-| `reverse_reads` | structure | for reads from the other end: `revcomp` (default, written on the template's strand, header indexes too) or `as_read` |
-| `i5_orientation`, `i7_orientation` | project | how the sheet writes each index relative to the read: `as_written`, `revcomp`, or `auto` (decided from the first `--orientation-reads` reads, default 200k: needs 100+ matching reads and 5x the other way, else stops and asks; the decision and counts go to `Reports/index_orientation.tsv`) |
-| `index_mismatches` | project | edits allowed per index (default 1) |
-| `index_required` | project | `unique` (default: one index that identifies the sample alone is enough; an index matching no sample is ignored, one matching another sample is a conflict), `unique_strict` (every index read must match), `all`, `i5`, `i7` |
-| `partial_reads` | run, project | `include` (default), `exclude` (counted only), `separate` (`<Project>/partial/`) |
-| `min_trimmed_length`, `trim` | run | drop assigned reads shorter than this after trimming; `trim = false` keeps whole reads |
+| `structure` | | A `[structures]` name or a built-in |
+| `i5_orientation`, `i7_orientation` | `"as_written"` | How the sheet writes each index relative to the read: `as_written`, `revcomp`, or `auto` (decided from the first `--orientation-reads` reads; needs 100+ matching reads and 5x the other way, else it stops and asks) |
+| `index_mismatches` | 1 | Edits allowed per index (insertions and deletions included) |
+| `index_required` | `"unique"` | `unique`: one index that identifies the sample on its own is enough; an index matching no sample is ignored; one matching another sample is a conflict. `unique_strict`: every index read must match. `all`: every index the sample has must be read and match. `i5` / `i7`: only that index is used |
+| `partial_reads` | `[run]` value | Per project |
+| `samples` | | List of `{ id, name?, i5?, i7?, adapter_3p? }` |
 
-## Usage
+Sample fields: `id` (file name), `name` (reported; defaults to `id`), `i5` / `i7` (as in the
+sample sheet; at least one), `adapter_3p` (the constant this sample's 3' adapter should be,
+when the template allows several: reads with another are counted in `demux_samples.tsv`).
+
+Samples whose indexes are too similar to tell apart with the allowed edits are refused when
+the config loads.
+
+## Example
+
+[`docs/examples/example.rdb-convert.toml`](docs/examples/example.rdb-convert.toml): a dual-index
+RNA project on a built-in structure read from either end, and single-index amplicons on a
+custom structure.
+
+```toml
+[run]
+input  = "/data/sbx/20261201_SEQ0001_Q1_R1"          # run folder (holds capture/)
+output = "/data/fastq/20261201_SEQ0001_Q1_R1"        # must be empty (or use --force)
+min_trimmed_length = 50       # drop assigned reads shorter than this after trimming
+partial_reads = "include"     # include | exclude | separate
+
+# Extra constants. P5, P7rc, TruSeqR1, TruSeqR2, SmallRNA_R2, NexteraR1, Nextera_3p,
+# TruSeq_P5R1 and SmallRNA_5p are built in.
+[constants]
+Amp_R1 = "CGCGTATCCCTTGGAGAACCACCTTGTTGG"
+Amp_3p = "GTTTAAGAGCTAAGCTGGAAACAGCCGGCCGC"
+
+# A built-in structure, adjusted: molecules may be read from either end.
+[structures.TruSeq_dual]
+strands = "both"
+
+# A custom structure: P5, an 8 bp i5, a custom primer, the insert, an optional 3' adapter.
+[structures.Amplicon_i5]
+template = "[lead:0-10] {P5} [i5:8] {Amp_R1} [ins] {Amp_3p}?"
+
+# Dual-index RNA libraries (TruSeq UD-style indexes).
+[projects.Smith_RNA]
+structure = "TruSeq_dual"
+i5_orientation = "auto"       # decided from the first reads of the run
+i7_orientation = "auto"
+index_mismatches = 1
+samples = [
+  { id = "Liver_1", i5 = "AGCGCTAGTC", i7 = "CCGCGGTTAG" },
+  { id = "Liver_2", i5 = "GATATCGAGT", i7 = "TTATAACCTG" },
+  { id = "Kidney_1", name = "Kidney 1", i5 = "CGCAGACGAA", i7 = "GGACTTGGTA" },
+]
+
+# Single-index amplicons: i5 only, partial reads written to their own files.
+[projects.Lee_Amplicons]
+structure = "Amplicon_i5"
+i5_orientation = "as_written"
+partial_reads = "separate"
+samples = [
+  { id = "Guide_A", i5 = "TCGCCTTA" },
+  { id = "Guide_B", i5 = "CTAGTACG" },
+  { id = "Guide_C", i5 = "TTCTGCCT" },
+]
+```
+
+`rdb-convert --config docs/examples/example.rdb-convert.toml --check` prints:
 
 ```
-cargo build --release
-./target/release/rdb-convert -o out/ /path/to/<run folder>
+structure TruSeq_dual: [lead:0-10] {P5} [i5:10] {TruSeqR1} [ins] {TruSeqR2} [i7:10] {P7rc}?
+  read from the other end: [lead:0-10] {rc:P7rc} [i7:10] {rc:TruSeqR2} [ins] {rc:TruSeqR1} [i5:10] {rc:P5}  (written Revcomp)
+structure Amplicon_i5: [lead:0-10] {P5} [i5:8] {Amp_R1} [ins] {Amp_3p}?
+project Smith_RNA: i5 auto -> undecided, i7 auto -> undecided
+project Lee_Amplicons: i5 as_written, i7 -
+S1   Smith_RNA    Liver_1    TruSeq_dual  i5 AGCGCTAGTC -> AGCGCTAGTC i7 CCGCGGTTAG -> CCGCGGTTAG Unique mm=1 partial=Include
+...
 ```
 
-The input is a run folder (the one holding `capture/` and `*.summary.json`) or individual
-`PrimaryAnalysis_*.rdb` files from one. The output folder must be empty unless `--force`.
+A real configuration with per-sample 3' adapters (10x Flex GEX and GDO libraries, plus an
+i5-only CRISPR screen on one run):
+[`docs/examples/20261123_SEQ1022_Q1_R3.rdb-convert.toml`](docs/examples/20261123_SEQ1022_Q1_R3.rdb-convert.toml).
 
-```
-out/
-  Undetermined_S0_L001_SBX_001.fastq.gz
-  Reports/
-    Demultiplex_Stats.csv     bcl-convert columns
-    fastq_list.csv            bcl-convert columns (Read2File empty)
-    rdb_inputs.tsv            each RDB: device, chunk, output file, blocks, reads written/dropped
-    rdb_convert_info.tsv      run name, RDB software version, lane and where it came from, options
-```
+## How reads are assigned
 
-File names follow bcl-convert (`{Sample}_S{n}_L{lane:03}_..._001.fastq.gz`) but with `SBX` where
-Illumina has `R1`, so the files are not mistaken for Illumina data while the sample, S number
-and lane parse the usual way.
+1. **Structure.** Each read is matched against every structure (and its reverse, with
+   `strands = "both"`): the 5' constants in narrow windows from the read start, allowing
+   insertions and deletions. Adapters are treated as landmarks, not evidence: if one required
+   5' constant is damaged beyond recognition, the indexes are placed from the other (which
+   must then match more closely). The structure with the fewest edits wins.
+2. **Indexes.** The index slots between constants are compared with every sample's indexes,
+   by edit distance, within `index_mismatches`.
+3. **Sample.** With the default `unique` rule, an index that identifies one sample on its own
+   assigns the read; an index matching no sample (a sequencing error) is ignored; indexes
+   naming two different samples are a conflict and the read goes to Undetermined. Conflicts
+   are real: on a pooled run they are mostly molecules carrying a swapped end (as with
+   Illumina index hopping, from amplifying pooled libraries), not misread indexes, so neither
+   index alone can be trusted.
+4. **Full or partial, and trimming.** The 3' adapter is searched along the insert (or a
+   prefix of it at the very end of the read). Found: the read is *full*, trimmed to the
+   insert. Not found: *partial*, kept to the end of the read.
+5. **Why not assigned.** Every Undetermined read gets a reason (`undetermined.tsv`):
+   no structure, ambiguous structure, index missing, no index match, index conflict, or two
+   samples matching equally well.
 
-| Option | Effect |
-|---|---|
-| `--lane N` | Lane for file names. Default: from the run's `*.summary.json` (sensor-module lane). |
-| `--split-by-device` | One file per GPU device: `..._L001_D01_SBX_001.fastq.gz` |
-| `--illumina-names` | `_R1_` instead of `_SBX_` |
-| `--min-length N` | Drop reads shorter than N bp (XOOS uses 50). Default keeps all. |
-| `--gzip-level N` | 1-9, default 1; 0 writes plain FASTQ |
-| `-t, --threads N` | Workers that format and compress (default: all cores) |
-| `--reader-threads N` | Parallel block reads (default 16) |
-| `--writer-threads N` | Output writers (default 8) |
-| `--max-reads N` | Read at most N reads per RDB (quick tests) |
-| `--per-rdb` | Debugging: one FASTQ per RDB, for comparison with XOOS `raw_failed` |
+## Performance and validation
 
-Output is BGZF (block gzip): any gzip reader works, `samtools fqidx` can index it, and files are
-byte-identical whatever the thread count. Read names are Roche's own
-(`@20261123:SEQ1022:Q1:R3:{cycle}:{cell}`), plus `:full` / `:partial` on demultiplexed reads
-(e.g. `@20261123:SEQ1022:Q1:R3:0:00000W:partial 1:N:0:N+TGTTATCGTT`). With raw FASTQ input,
-the original first word is kept and the same suffix added. Full = the read reaches the 3'
-adapter, so the whole insert is present; partial = it stops inside the insert, and was
-assigned on the index at the start of the read alone.
+- **Speed:** a 24-billion-read run (2.8 TB of RDB) in 20 minutes on a 256-core host, about
+  20 million reads/s, 7.6 GB of memory. Raw FASTQ input is limited by gzip decoding, one
+  thread per input file.
+- **Against XOOS demux** (custom designs): validated on seven runs; on a 120-million-read 10x
+  Multiome subset, per-library counts within 1% of XOOS, with 0.05% of reads put in different
+  libraries.
+- **Against Illumina:** the same libraries sequenced on Illumina give a truth set (cell
+  barcode + UMI identify the molecule). Reads assigned on both indexes are 99.3% in the right
+  library; reads assigned on one index, or recovered from damaged adapters, 98.1-98.6%.
 
-Speed (256-core host, RDBs on `/slow-garfield`): a 24-billion-read run (2.8 TB of RDB) in
-20 minutes, about 20 million reads/s, 7.6 GB of memory. See `docs/design.md` for the pipeline
-and for validation against XOOS on seven runs.
+Details in [`docs/design.md`](docs/design.md); RDB format notes in
+[`docs/rdb-format.md`](docs/rdb-format.md); changes in [`CHANGELOG.md`](CHANGELOG.md).
+
+## Limitations
+
+- **Simplex only.** SBX-D duplex consensus and native SBX duplex runs stay on Roche XOOS
+  `demux`.
+- **No UMI or cell-barcode extraction yet** (`[umi:N]`, `[cb:N]` in templates are planned).
+  Cell barcodes and UMIs stay in the insert, where downstream tools find them.
+- Combinatorial sheets (samples sharing an index) need reads that reach both indexes;
+  partial reads of such samples go to Undetermined.
+
+## Licensing
+
+Apache-2.0 (see [`LICENSE`](LICENSE)).
+
+rdb-convert is a clean-room implementation, written from documentation and observed read
+structures. It contains no code from Roche XOOS, which is under the XOOS Public License
+(limited to data from Roche instruments). Contributors: do not copy or translate XOOS code.

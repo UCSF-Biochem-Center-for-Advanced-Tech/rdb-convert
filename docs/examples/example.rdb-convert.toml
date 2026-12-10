@@ -1,0 +1,46 @@
+# Example rdb-convert run TOML: two projects on one SBX run.
+#   rdb-convert --config example.rdb-convert.toml --check   # validate, show resolved indexes
+#   rdb-convert --config example.rdb-convert.toml           # run
+
+[run]
+input  = "/data/sbx/20261201_SEQ0001_Q1_R1"          # run folder (holds capture/)
+output = "/data/fastq/20261201_SEQ0001_Q1_R1"        # must be empty (or use --force)
+min_trimmed_length = 50       # drop assigned reads shorter than this after trimming
+partial_reads = "include"     # include | exclude | separate
+
+# Extra constants. P5, P7rc, TruSeqR1, TruSeqR2, SmallRNA_R2, NexteraR1, Nextera_3p,
+# TruSeq_P5R1 and SmallRNA_5p are built in.
+[constants]
+Amp_R1 = "CGCGTATCCCTTGGAGAACCACCTTGTTGG"
+Amp_3p = "GTTTAAGAGCTAAGCTGGAAACAGCCGGCCGC"
+
+# A built-in structure, adjusted: molecules may be read from either end.
+[structures.TruSeq_dual]
+strands = "both"
+
+# A custom structure: P5, an 8 bp i5, a custom primer, the insert, an optional 3' adapter.
+[structures.Amplicon_i5]
+template = "[lead:0-10] {P5} [i5:8] {Amp_R1} [ins] {Amp_3p}?"
+
+# Dual-index RNA libraries (TruSeq UD-style indexes).
+[projects.Smith_RNA]
+structure = "TruSeq_dual"
+i5_orientation = "auto"       # decided from the first reads of the run
+i7_orientation = "auto"
+index_mismatches = 1
+samples = [
+  { id = "Liver_1", i5 = "AGCGCTAGTC", i7 = "CCGCGGTTAG" },
+  { id = "Liver_2", i5 = "GATATCGAGT", i7 = "TTATAACCTG" },
+  { id = "Kidney_1", name = "Kidney 1", i5 = "CGCAGACGAA", i7 = "GGACTTGGTA" },
+]
+
+# Single-index amplicons: i5 only, partial reads written to their own files.
+[projects.Lee_Amplicons]
+structure = "Amplicon_i5"
+i5_orientation = "as_written"
+partial_reads = "separate"
+samples = [
+  { id = "Guide_A", i5 = "TCGCCTTA" },
+  { id = "Guide_B", i5 = "CTAGTACG" },
+  { id = "Guide_C", i5 = "TTCTGCCT" },
+]

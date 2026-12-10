@@ -80,7 +80,13 @@ fn main() -> Result<()> {
 
     let design = cli.config.as_deref().map(Design::load).transpose()?;
     let input_paths: Vec<PathBuf> = match (&cli.inputs[..], &design) {
-        ([], Some(d)) if cli.check && d.input.is_none() => Vec::new(),
+        // --check validates a config before the run exists: a missing run folder is not an error.
+        ([], Some(d)) if cli.check && d.input.as_ref().is_none_or(|p| !p.exists()) => {
+            if let Some(p) = &d.input {
+                eprintln!("note: run.input {} not found; checking the config alone", p.display());
+            }
+            Vec::new()
+        }
         ([], Some(d)) => match &d.input {
             Some(p) => vec![p.clone()],
             None => bail!("no inputs: give a run folder or set run.input in the config"),
@@ -123,6 +129,14 @@ fn main() -> Result<()> {
                     );
                 }
                 Some(dm)
+            }
+            None if cli.check => {
+                print_design(&d);
+                eprintln!(
+                    "note: auto index orientations are decided from the run's reads; shown as \
+                     as_written until then"
+                );
+                return Ok(());
             }
             None => {
                 print_design(&d);

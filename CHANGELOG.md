@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.3 (2026-12-10)
+
+### Changed
+- README rewritten for GitHub: the problem, usage, command-line and TOML reference, example.
+- `--check` works before the run exists: a missing `run.input` is noted and the config is
+  checked alone; `auto` orientations are shown as undecided.
+- `sheet2toml --help` shows its own description.
+
+### Added
+- `docs/examples/example.rdb-convert.toml`: a generic two-project example.
+
 ## 0.3.2 (2026-12-10)
 
 ### Changed
