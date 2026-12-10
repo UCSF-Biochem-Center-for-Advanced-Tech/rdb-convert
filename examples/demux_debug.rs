@@ -1,5 +1,7 @@
 //! Classify reads from a FASTQ (stdin, plain text) with a run config and summarise why
 //! reads are not assigned: `zcat Undetermined*.fastq.gz | demux_debug run.toml [N]`.
+//! With `DUMP=<reason>` (e.g. `no_structure`), the sequences of reads with that reason are
+//! also written to stderr, one per line.
 use std::collections::HashMap;
 use std::io::BufRead;
 
@@ -15,6 +17,8 @@ fn main() -> anyhow::Result<()> {
     let mut tally: HashMap<(String, String), u64> = HashMap::new();
     let mut examples: HashMap<String, Vec<String>> = HashMap::new();
     let mut totals: HashMap<String, u64> = HashMap::new();
+    let dump = std::env::var("DUMP").ok();
+    let mut one_landmark = 0u64;
     let mut n = 0;
     while let (Some(_h), Some(seq), Some(_p), Some(_q)) =
         (lines.next(), lines.next(), lines.next(), lines.next())
@@ -39,7 +43,13 @@ fn main() -> anyhow::Result<()> {
                 .entry((key.clone(), format!("i5={} i7={}", obs(0), obs(1))))
                 .or_default() += 1;
         }
+        if dump.as_deref() == Some(c.reason.name()) {
+            eprintln!("{seq}");
+        }
         *totals.entry(key.clone()).or_default() += 1;
+        if c.one_landmark && c.reason == Reason::Assigned {
+            one_landmark += 1;
+        }
         let ex = examples.entry(key).or_default();
         if ex.len() < 6 {
             ex.push(format!(
@@ -56,6 +66,7 @@ fn main() -> anyhow::Result<()> {
     for k in &keys {
         println!("{:10} {k}", totals[k]);
     }
+    println!("{one_landmark:10} of the assigned placed from one 5' constant");
     for k in keys {
         println!("== {k}");
         for e in &examples[&k] {

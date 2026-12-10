@@ -40,8 +40,9 @@ rdb-convert --config run.toml -o OUT --max-reads 200000 RUN_FOLDER   # quick tes
 rdb-convert --config run.toml -o OUT RAW_FASTQ_FOLDER   # raw PrimaryAnalysis_*.fastq.gz
 ```
 
-Output: `<Project>/<Sample_ID>_S<n>_L<lane>_SBX_001.fastq.gz` per sample (insert only, with the
-observed indexes as a bcl-convert-style `1:N:0:<i7>+<i5>` comment), untrimmed
+Output: `<Project>/<Sample_ID>_S<n>_L<lane>_SBX_001.fastq.gz` per sample (insert only; the read
+id ends in `:full` or `:partial`, so aligners keep it in the read name; the observed indexes
+follow as a bcl-convert-style `1:N:0:<i7>+<i5>` comment, `N` for one not reached), untrimmed
 `Undetermined_S0_...` for the rest, and in `Reports/`: `Demultiplex_Stats.csv` (bcl-convert
 columns), `demux_samples.tsv` (full/partial, index mismatches, which index assigned the read,
 3' adapter agreement, mean insert, reads from the other end), `undetermined.tsv` (why reads were not assigned),
@@ -89,7 +90,7 @@ Key settings (see the example for the rest):
 | Setting | Where | Meaning |
 |---|---|---|
 | `template` | structure | read structure, e.g. `[lead:0-10] {P5} [i5:10] {TruSeqR1} [ins] ({TruSeqR2}\|{SmallRNA_R2}) [i7:10] {P7rc}?` |
-| `error_rate_5p` / `error_rate_3p` | structure | edits allowed in constants, share of length (default 0.2 / 0.15); `{NAME~K}` sets one |
+| `error_rate_5p` / `error_rate_3p` | structure | edits allowed in constants, share of length (default 0.3 / 0.15); `{NAME~K}` sets one. Constants are landmarks: when one required 5' constant is not found, the indexes are placed from the other (which must then match within two thirds of its allowance) |
 | `min_adapter_overlap` | run, structure | adapter bases needed at the read end to call it full (default 6) |
 | `strands` | structure | `forward` (default): reads start at the template's first element. `both`: molecules may be read from either end; the reversed template (order reversed, constants reverse-complemented, lead kept first) is matched too |
 | `reverse_reads` | structure | for reads from the other end: `revcomp` (default, written on the template's strand, header indexes too) or `as_read` |
@@ -138,7 +139,11 @@ and lane parse the usual way.
 
 Output is BGZF (block gzip): any gzip reader works, `samtools fqidx` can index it, and files are
 byte-identical whatever the thread count. Read names are Roche's own
-(`@20261123:SEQ1022:Q1:R3:{cycle}:{cell}`).
+(`@20261123:SEQ1022:Q1:R3:{cycle}:{cell}`), plus `:full` / `:partial` on demultiplexed reads
+(e.g. `@20261123:SEQ1022:Q1:R3:0:00000W:partial 1:N:0:N+TGTTATCGTT`). With raw FASTQ input,
+the original first word is kept and the same suffix added. Full = the read reaches the 3'
+adapter, so the whole insert is present; partial = it stops inside the insert, and was
+assigned on the index at the start of the read alone.
 
 Speed (256-core host, RDBs on `/slow-garfield`): a 24-billion-read run (2.8 TB of RDB) in
 20 minutes, about 20 million reads/s, 7.6 GB of memory. See `docs/design.md` for the pipeline

@@ -56,10 +56,12 @@ pub enum Element {
     Insert,
 }
 
-/// Default edits allowed in constants, as a fraction of their length. 5' constants are found
-/// in narrow windows, where even 20% errors cannot match by chance (SBX reads carry many
-/// errors in their first ~80 bases); the 3' adapter is searched along the whole insert, so
-/// it gets less.
+/// Default edits allowed in constants, as a fraction of their length. Constants are only
+/// landmarks for the indexes and the insert; the sample sheet decides. 5' constants are found
+/// in narrow windows, where even 30% errors rarely match by chance (SBX reads carry many
+/// errors in their first ~80 bases; 30% instead of 20% assigns 1.8% more CAT02 reads, 98.6%
+/// of them to the library Illumina reads put them in); the 3' adapter is searched along the
+/// whole insert, so it gets less.
 #[derive(Debug, Clone, Copy)]
 pub struct ErrorRates {
     pub five: f64,
@@ -69,7 +71,7 @@ pub struct ErrorRates {
 impl Default for ErrorRates {
     fn default() -> Self {
         ErrorRates {
-            five: 0.2,
+            five: 0.3,
             three: 0.15,
         }
     }
@@ -429,7 +431,7 @@ mod tests {
             _ => panic!(),
         }
         match &r.five[3] {
-            Element::Fixed { alts, .. } => assert_eq!(alts[0].max_edits, 7), // 20% of 34
+            Element::Fixed { alts, .. } => assert_eq!(alts[0].max_edits, 10), // 30% of 34
             _ => panic!(),
         }
         // Nothing after the insert: cannot be read from the other end.

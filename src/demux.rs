@@ -111,6 +111,8 @@ struct Five {
     /// Which alternative the last constant before the insert matched (for reversed templates
     /// this is the 3' adapter).
     last_alt: Option<u8>,
+    /// A required 5' constant was not found; the indexes were placed from its neighbour.
+    one_landmark: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -140,6 +142,8 @@ pub struct Call {
     pub alt: Option<u8>,
     /// Matched the structure's reversed template (read from the other end).
     pub reverse: bool,
+    /// One required 5' constant was not found; the indexes were placed from the other.
+    pub one_landmark: bool,
 }
 
 fn find_alts(
@@ -177,37 +181,101 @@ fn alt_k(alts: &[crate::template::Constant]) -> usize {
     alts.iter().map(|a| a.max_edits as usize).max().unwrap_or(0)
 }
 
+/// The 5' side of a read: every required constant found, or failing that, all but one of
+/// them (`one_landmark`): adapters are only landmarks for the indexes and the insert, and SBX
+/// reads often damage one beyond recognition. An index next to the missing constant is placed
+/// from the constant on its other side; the sample sheet then decides whether it is real.
 fn parse_five(t: &Template, read: &[u8]) -> Option<Five> {
+    if let Some(f) = parse_five_skipping(t, read, None) {
+        return Some(f);
+    }
+    let required = t
+        .five
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| matches!(e, Element::Fixed { optional: false, .. }));
+    let mut best: Option<Five> = None;
+    for (i, _) in required {
+        if let Some(f) = parse_five_skipping(t, read, Some(i))
+            && best.as_ref().is_none_or(|b| f.edits < b.edits)
+        {
+            best = Some(f);
+        }
+    }
+    best
+}
+
+/// `skip`: position in `t.five` of a required constant to treat as missing.
+fn parse_five_skipping(t: &Template, read: &[u8], skip: Option<usize>) -> Option<Five> {
     let (lead_min, lead_max) = t.lead().unwrap_or((0, 0));
     let mut f = Five::default();
     let mut cur = 0usize;
     let mut first = true;
+    let mut found_any = false;
+    // The first constant was skipped: where it would have ended (range) and its length.
+    let mut virtual_first: Option<(usize, usize, usize)> = None;
     let mut pending: Option<(usize, usize)> = None; // (slot ix, len)
-    for e in &t.five {
+    for (pos, e) in t.five.iter().enumerate() {
         match e {
             Element::Lead { .. } | Element::Insert => {}
             Element::Index { slot, len } => pending = Some((slot_ix(*slot), *len)),
             Element::Fixed { alts, optional } => {
                 let (m, k) = (alt_len(alts), alt_k(alts));
                 let gap = pending.map_or(0, |p| p.1);
+                if skip == Some(pos) {
+                    // Length of the missing constant: its shortest alternative (an inferred
+                    // insert start may then keep an adapter base, but never loses insert).
+                    let m = alts.iter().map(|a| a.pattern.len()).min().unwrap_or(m);
+                    f.one_landmark = true;
+                    f.edits += k as u32; // a full parse is preferred over this one
+                    if first {
+                        virtual_first = Some((lead_min + m, lead_max + m + k, m));
+                    } else {
+                        if let Some((s, n)) = pending.take() {
+                            f.idx[s] = Some(cur..cur + n);
+                        }
+                        cur += gap + m;
+                        if cur > read.len() {
+                            return None;
+                        }
+                    }
+                    first = false;
+                    continue;
+                }
                 let (lo, hi) = if first {
                     (lead_min.saturating_sub(SLACK), lead_max + m + k + SLACK)
+                } else if let Some((vlo, vhi, _)) = virtual_first {
+                    ((vlo + gap).saturating_sub(SLACK + k), vhi + gap + m + k + SLACK)
                 } else {
                     ((cur + gap).saturating_sub(SLACK), cur + gap + m + k + SLACK)
                 };
-                match find_alts(alts, read, lo, hi) {
+                // With a constant missing, the ones left must match confidently (two thirds of
+                // the usual allowance): a lone landmark found by chance would misplace the index.
+                let hit = find_alts(alts, read, lo, hi)
+                    .filter(|(h, _)| skip.is_none() || h.edits as usize * 3 <= k * 2);
+                match hit {
                     Some((h, alt)) => {
-                        if let Some((s, _)) = pending.take() {
-                            f.idx[s] = Some(cur..h.start.max(cur));
+                        if let Some((s, n)) = pending.take() {
+                            f.idx[s] = Some(if let Some((_, _, m0)) = virtual_first {
+                                // Placed back from this constant: the index ends where it starts.
+                                f.lead = h.start.saturating_sub(n + m0);
+                                h.start.saturating_sub(n)..h.start
+                            } else {
+                                cur..h.start.max(cur)
+                            });
+                        } else if let Some((_, _, m0)) = virtual_first {
+                            f.lead = h.start.saturating_sub(m0);
                         }
+                        virtual_first = None;
                         if first {
                             f.lead = h.start;
                         }
+                        found_any = true;
                         f.edits += h.edits;
                         f.last_alt = Some(alt);
                         cur = h.end;
                     }
-                    None if *optional && !first => {
+                    None if *optional && !first && virtual_first.is_none() => {
                         f.last_alt = None;
                         if let Some((s, n)) = pending.take() {
                             f.idx[s] = Some(cur..cur + n);
@@ -222,6 +290,9 @@ fn parse_five(t: &Template, read: &[u8]) -> Option<Five> {
                 first = false;
             }
         }
+    }
+    if !found_any || virtual_first.is_some() {
+        return None; // nothing found, or nothing after the skipped first constant to anchor on
     }
     if let Some((s, n)) = pending {
         if cur + n > read.len() {
@@ -449,6 +520,24 @@ impl Demuxer {
             let ok = |k: usize| dist[k].is_some_and(|x| x <= s.mismatches);
             let has = |k: usize| s.index[k].is_some();
             let seen = |k: usize| dist[k].is_some();
+            let unique = |missing: &mut bool| {
+                // Indexes that match this sample decide; one that matches no sample at all
+                // (sequencing errors) is ignored; one that matches another sample is a
+                // conflict.
+                let other = |k: usize| slot_matches[k].iter().any(|&x| x != si);
+                let good: Vec<usize> = (0..2).filter(|&k| has(k) && ok(k)).collect();
+                let all_good = (0..2).all(|k| !has(k) || ok(k));
+                let alone = good.iter().any(|&k| s.alone_on[k]);
+                let vetoed = (0..2).any(|k| has(k) && seen(k) && !ok(k) && other(k));
+                let pass = !good.is_empty() && !vetoed && (all_good || alone);
+                if !good.is_empty() && !pass && !vetoed {
+                    *missing = true;
+                }
+                if !(0..2).any(|k| has(k) && seen(k)) {
+                    *missing = true;
+                }
+                (pass, [has(0) && ok(0), has(1) && ok(1)])
+            };
             let (pass, used) = match s.index_required {
                 IndexRequired::I5 => (ok(0), [true, false]),
                 IndexRequired::I7 => (ok(1), [false, true]),
@@ -460,24 +549,7 @@ impl Demuxer {
                     }
                     (all_seen && all_ok, [has(0), has(1)])
                 }
-                IndexRequired::Unique => {
-                    // Indexes that match this sample decide; one that matches no sample at
-                    // all (sequencing errors) is ignored; one that matches another sample is
-                    // a conflict.
-                    let other = |k: usize| slot_matches[k].iter().any(|&x| x != si);
-                    let good: Vec<usize> = (0..2).filter(|&k| has(k) && ok(k)).collect();
-                    let all_good = (0..2).all(|k| !has(k) || ok(k));
-                    let alone = good.iter().any(|&k| s.alone_on[k]);
-                    let vetoed = (0..2).any(|k| has(k) && seen(k) && !ok(k) && other(k));
-                    let pass = !good.is_empty() && !vetoed && (all_good || alone);
-                    if !good.is_empty() && !pass && !vetoed {
-                        missing = true;
-                    }
-                    if !(0..2).any(|k| has(k) && seen(k)) {
-                        missing = true;
-                    }
-                    (pass, [has(0) && ok(0), has(1) && ok(1)])
-                }
+                IndexRequired::Unique => unique(&mut missing),
                 IndexRequired::UniqueStrict => {
                     let any_seen = (0..2).any(|k| has(k) && seen(k));
                     let seen_ok = (0..2).all(|k| !(has(k) && seen(k)) || ok(k));
@@ -552,6 +624,7 @@ impl Demuxer {
             used: [false; 2],
             alt: None,
             reverse: false,
+            one_landmark: false,
         };
         let cands = self.locate(read);
         if cands.is_empty() {
@@ -585,6 +658,7 @@ impl Demuxer {
                     // Reversed: the forward 3' adapter is the last constant before the insert.
                     alt: if rev { five.last_alt } else { three.alt },
                     reverse: rev,
+                    one_landmark: five.one_landmark,
                 }
             })
             .collect();
@@ -1028,6 +1102,42 @@ mod tests {
         // Forward reads are unaffected.
         let c = both.classify(format!("CAACAA{molecule}").as_bytes());
         assert!(!c.reverse && c.full);
+    }
+
+    #[test]
+    fn one_landmark_places_the_index() {
+        let both = Demuxer::new(r3_with(|t| {
+            t.replace(
+                "[structures.TruSeq_dual]\n",
+                "[structures.TruSeq_dual]\nstrands = \"both\"\n",
+            )
+        }));
+        let molecule = format!("{P5}TGTTATCGTT{R1}{INSERT}{SRNA}GTCACGGGTG{P7RC}");
+        let read = rc(&molecule);
+        let (p7, rest) = read.split_at(P7RC.len());
+        assert_eq!(p7, rc(P7RC));
+        // P7 unrecognisable: i7 is placed back from the small RNA primer after it.
+        let junk = "GTCAGTCAGTCAGTCAGTCAGTCAGTCAGTCAGTCA";
+        let damaged = format!("CAACAA{}{rest}", &junk[..P7RC.len()]);
+        let c = both.classify(damaged.as_bytes());
+        assert_eq!(c.reason, Reason::Assigned);
+        assert!(c.one_landmark && c.reverse && c.full);
+        assert_eq!(both.design.samples[c.sample.unwrap()].id, "ABLG01_GEX");
+        assert_eq!(&damaged[c.insert.clone()], rc(INSERT));
+        // Primer after i7 unrecognisable: i7 is read after P7, the insert start inferred.
+        let (head, tail) = rest.split_at(10 + SRNA.len());
+        let damaged = format!("CAACAA{p7}{}{}{tail}", &head[..10], &junk[..SRNA.len()]);
+        let c = both.classify(damaged.as_bytes());
+        assert_eq!(c.reason, Reason::Assigned);
+        assert!(c.one_landmark);
+        assert_eq!(both.design.samples[c.sample.unwrap()].id, "ABLG01_GEX");
+        assert_eq!(&damaged[c.insert.clone()], rc(INSERT));
+        // Both gone: no structure.
+        let damaged = format!("CAACAA{}{}{}{tail}", &junk[..P7RC.len()], &head[..10], &junk[..SRNA.len()]);
+        assert_eq!(both.classify(damaged.as_bytes()).reason, Reason::NoStructure);
+        // Intact reads still use both landmarks.
+        let c = both.classify(format!("CAACAA{read}").as_bytes());
+        assert!(!c.one_landmark);
     }
 
     #[test]
