@@ -14,6 +14,7 @@ fn main() -> anyhow::Result<()> {
     let mut lines = stdin.lock().lines();
     let mut tally: HashMap<(String, String), u64> = HashMap::new();
     let mut examples: HashMap<String, Vec<String>> = HashMap::new();
+    let mut totals: HashMap<String, u64> = HashMap::new();
     let mut n = 0;
     while let (Some(_h), Some(seq), Some(_p), Some(_q)) =
         (lines.next(), lines.next(), lines.next(), lines.next())
@@ -38,6 +39,7 @@ fn main() -> anyhow::Result<()> {
                 .entry((key.clone(), format!("i5={} i7={}", obs(0), obs(1))))
                 .or_default() += 1;
         }
+        *totals.entry(key.clone()).or_default() += 1;
         let ex = examples.entry(key).or_default();
         if ex.len() < 6 {
             ex.push(format!(
@@ -50,6 +52,10 @@ fn main() -> anyhow::Result<()> {
     }
     let mut keys: Vec<_> = examples.keys().cloned().collect();
     keys.sort();
+    println!("== reads by reason/structure");
+    for k in &keys {
+        println!("{:10} {k}", totals[k]);
+    }
     for k in keys {
         println!("== {k}");
         for e in &examples[&k] {

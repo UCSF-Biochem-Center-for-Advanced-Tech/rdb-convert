@@ -412,24 +412,40 @@ impl Demuxer {
         let mut matched_on = [false; 2]; // some sample matched on this slot alone
         let mut matched_sample = [usize::MAX; 2];
         let mut conflict = false;
-        for &si in &d.structures[st].samples {
-            let s = &d.samples[si];
-            let mut dist = [None::<u32>; 2];
-            let patterns = if rev {
-                &s.index_pattern_rc
-            } else {
-                &s.index_pattern
-            };
-            for k in 0..2 {
-                if let (Some(bc), Some(o)) = (&patterns[k], obs[k]) {
-                    let x = bc.best(o);
-                    if x <= s.mismatches {
-                        matched_on[k] = true;
-                        matched_sample[k] = si;
+        // Distances first: the unique rule needs to know which samples each slot matches.
+        let dists: Vec<[Option<u32>; 2]> = d.structures[st]
+            .samples
+            .iter()
+            .map(|&si| {
+                let s = &d.samples[si];
+                let patterns = if rev {
+                    &s.index_pattern_rc
+                } else {
+                    &s.index_pattern
+                };
+                let mut dist = [None::<u32>; 2];
+                for k in 0..2 {
+                    if let (Some(bc), Some(o)) = (&patterns[k], obs[k]) {
+                        dist[k] = Some(bc.best(o));
                     }
-                    dist[k] = Some(x);
+                }
+                dist
+            })
+            .collect();
+        // Samples each slot matches (within each sample's allowance).
+        let mut slot_matches: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
+        for (n, &si) in d.structures[st].samples.iter().enumerate() {
+            for k in 0..2 {
+                if dists[n][k].is_some_and(|x| x <= d.samples[si].mismatches) {
+                    matched_on[k] = true;
+                    matched_sample[k] = si;
+                    slot_matches[k].push(si);
                 }
             }
+        }
+        for (n, &si) in d.structures[st].samples.iter().enumerate() {
+            let s = &d.samples[si];
+            let dist = dists[n];
             let ok = |k: usize| dist[k].is_some_and(|x| x <= s.mismatches);
             let has = |k: usize| s.index[k].is_some();
             let seen = |k: usize| dist[k].is_some();
@@ -445,6 +461,24 @@ impl Demuxer {
                     (all_seen && all_ok, [has(0), has(1)])
                 }
                 IndexRequired::Unique => {
+                    // Indexes that match this sample decide; one that matches no sample at
+                    // all (sequencing errors) is ignored; one that matches another sample is
+                    // a conflict.
+                    let other = |k: usize| slot_matches[k].iter().any(|&x| x != si);
+                    let good: Vec<usize> = (0..2).filter(|&k| has(k) && ok(k)).collect();
+                    let all_good = (0..2).all(|k| !has(k) || ok(k));
+                    let alone = good.iter().any(|&k| s.alone_on[k]);
+                    let vetoed = (0..2).any(|k| has(k) && seen(k) && !ok(k) && other(k));
+                    let pass = !good.is_empty() && !vetoed && (all_good || alone);
+                    if !good.is_empty() && !pass && !vetoed {
+                        missing = true;
+                    }
+                    if !(0..2).any(|k| has(k) && seen(k)) {
+                        missing = true;
+                    }
+                    (pass, [has(0) && ok(0), has(1) && ok(1)])
+                }
+                IndexRequired::UniqueStrict => {
                     let any_seen = (0..2).any(|k| has(k) && seen(k));
                     let seen_ok = (0..2).all(|k| !(has(k) && seen(k)) || ok(k));
                     let all_seen = (0..2).all(|k| !has(k) || seen(k));

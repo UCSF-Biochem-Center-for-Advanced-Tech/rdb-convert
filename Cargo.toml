@@ -1,6 +1,6 @@
 [package]
 name = "rdb-convert"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 description = "bcl-convert-style FASTQ conversion and demultiplexing of Roche SBX simplex RDB files"
 license = "Apache-2.0"
@@ -14,6 +14,7 @@ name = "rdb-convert"
 path = "src/main.rs"
 
 [dependencies]
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 crossbeam-channel = "0.5.17"
@@ -24,4 +25,3 @@ serde_json = "1.0.157"
 toml = { version = "1.2.3", features = ["preserve_order"] }
 
 [dev-dependencies]
-flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }

@@ -189,3 +189,33 @@ says to review the structure.
 
 Future: UMIs and cell barcodes (`[umi:N]`, `[cb:N]`), written to the read header.
 
+### Three-way comparison on CAT02 (2026-12-10)
+
+CAT02 (10x Multiome GEX, 14 libraries, TruSeq dual index, run1 read from the P7 end), raw
+FASTQ chunk 1 of all four devices: 120,431,783 reads. Config from `sheet2toml
+CE15204_bclconvert_input.csv=TruSeq_dual` plus `strands = "both"`; auto orientation chose i5
+reverse-complemented, i7 as written (the sheet says Index2ColumnReverseComplement). XOOS demux
+1.2.0 with a custom P7-first design (`P7X-DX-TRUSEQ`); morselle 0.8.2 `extract` with the sheet
+and the ARC whitelist.
+
+| | Assigned to a library | Written | Time (64 threads) |
+|---|---|---|---|
+| rdb-convert | 85.7% | 80.8% (>= 50 bp trimmed) | 70 s |
+| XOOS demux | 85.3% | 81.0% | 73 s |
+| morselle (index demux, before its cell-barcode gate) | 62.1% | 40.6% (pairs) | 75 s |
+
+Per read (1-in-50 sample by name hash): rdb-convert and XOOS put 79.1% in the same library,
+0.05% in different ones, 1.6% / 1.8% only one of them. Libraries rank identically in all
+three. Two rdb-convert fixes came out of this (see CHANGELOG): a matcher that ended
+adapters early, and the unique rule rejecting reads whose second index had 2+ errors. Before
+them rdb-convert wrote 77.7%. On R3 the same fixes raise assignment from 72.3% to 77.9%.
+
+The delivered CAT02 `demuxed_fastqs` (provenance unconfirmed) cannot be compared read by read:
+read names are sensor-well ids reused across chunks and runs; `S000001` starts with device 0
+chunk 1 but its end is in none of device 0/1 chunks 1-8 of either run. In aggregate it assigns
+96.6% of a chunk's worth of reads, unevenly (V6, M5, M6-2 +28-37% over XOOS; V2, M2, V7, M7
+within 3%).
+
+Remaining unassigned in rdb-convert: 12.1% no structure (P7 or the R2 adapter not found within
+the allowed errors, or runway over 10 bases), 1.3% no index match, 0.8% conflicts.
+

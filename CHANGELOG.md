@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.3.1 (2026-12-10)
+
+### Added
+- Raw FASTQ input (`PrimaryAnalysis_*.fastq[.gz]`, a folder of them, or files; device from a
+  `device_N` folder, else 0). Demultiplexing only (needs `--config`); one reader per file
+  (gzip is sequential) feeding the shared worker pool; output identical at any thread count
+  and, for the same reads, identical to RDB input (names included).
+- `demux_debug` prints read totals per reason.
+
+### Changed
+- `index_required = "unique"` (default): an index that matches no sample no longer blocks
+  assignment when the other index identifies the sample on its own; one that matches another
+  sample is still a conflict. The 0.3 rule is `unique_strict`.
+
+### Fixed
+- Constant matching stopped at the first end within the edit allowance when a read error held
+  the distance level for a base, ending adapters up to k bases early and shifting the next
+  index out of its search window (CAT02: about 1 in 7 of the reads XOOS assigned and we did not).
+
 ## 0.3.0 (2026-12-09)
 
 ### Added
