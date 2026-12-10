@@ -1,0 +1,63 @@
+# rdb-convert input for run 20261123_SEQ1022_Q1_R3_ABLG_V3-DG_P5-conversion_82700956J
+# Run: rdb-convert --config this.toml   (or: rdb-convert --config this.toml --check)
+#
+# Facility description: P5-converted Illumina libraries. The i5 barcode is read forward on SBX,
+# not reverse-complemented as on the NovaSeq, and follows P5 (AATGATACGGCGACCACCGAGATCTACAC).
+# Only ABLG01 has an i7, which sits before ATCTCGTATGCCGTCTTCTGCTTG; the adapter before it is
+# TruSeq R2 for GDO and small RNA Read 2 for GEX.
+#
+# Checked on 1 M reads of this run (exact matches): ABLG01 sheet i5 values appear
+# reverse-complemented (72,027 reads), Liu i5 values as written (91,215); ABLG01 i7 as written;
+# GEX i7 preceded by small RNA R2, GDO i7 by TruSeq R2.
+
+[run]
+input  = "/slow-garfield/roche/26_11-SEQ1022/20261123_SEQ1022_Q1_R3_ABLG_V3-DG_P5-conversion_82700956J"
+output = "/fast-garfield/data-ready/roche/20261123_SEQ1022_Q1_R3_ABLG_V3-DG_P5-conversion_82700956J/rdb-convert"
+# lane = 1                     # default: from summary.json
+min_trimmed_length = 50
+trim = true
+
+[constants]                    # P5, P7rc, TruSeqR1, TruSeqR2 would be built in; listed here for clarity
+P5          = "AATGATACGGCGACCACCGAGATCTACAC"
+P7rc        = "ATCTCGTATGCCGTCTTCTGCTTG"
+TruSeqR1    = "ACACTCTTTCCCTACACGACGCTCTTCCGATCT"
+TruSeqR2    = "AGATCGGAAGAGCACACGTCTGAACTCCAGTCAC"
+SmallRNA_R2 = "TGGAATTCTCGGGTGCCAAGGAACTCCAGTCAC"
+LiuR1       = "CGCGTATCCCTTGGAGAACCACCTTGTTGG"
+Liu_3p      = "GTTTAAGAGCTAAGCTGGAAACAGCCGGCCGC"
+
+# 10x Flex, dual index. The 3' adapter depends on the sample (set per sample below), so the
+# template allows either; a read whose 3' adapter disagrees with its sample is counted.
+[structures.TruSeq_dual]
+template = "[lead:0-10] {P5} [i5:10] {TruSeqR1} [ins] ({TruSeqR2}|{SmallRNA_R2}) [i7:10] {P7rc}?"
+# strands = "both"   # if molecules could also be read from the P7 end (R3: ~20 in 800k reads)
+
+# Liu V3 dual guide: i5 only, no i7.
+[structures.Liu_i5]
+template = "[lead:0-10] {P5} [i5:8] {LiuR1} [ins] {Liu_3p}?"
+
+[projects.ABLG01]
+structure = "TruSeq_dual"
+i5_orientation = "revcomp"     # sheet i5 written for the NovaSeq; "auto" also finds this
+i7_orientation = "as_written"
+index_mismatches = 1
+samples = [
+  { id = "ABLG01_GEX", name = "GEX", i5 = "AACGATAACA", i7 = "GTCACGGGTG", adapter_3p = "SmallRNA_R2" },
+  { id = "ABLG01_GDO", name = "GDO", i5 = "ATTGACAGTC", i7 = "CACCGCACCA", adapter_3p = "TruSeqR2" },
+]
+
+[projects.V3-Liu-Lab]
+structure = "Liu_i5"
+i5_orientation = "as_written"
+index_mismatches = 1
+samples = [
+  { id = "DIPG7Zim3_inVTScreen_RT_1",   i5 = "TCGCCTTA" },
+  { id = "DIPG7Zim3_inVTScreen_RT_2",   i5 = "CTAGTACG" },
+  { id = "DIPG7Zim3_inVTScreen_RT_3",   i5 = "TTCTGCCT" },
+  { id = "DIPG7Zim3_inVTScreen_noRT_1", name = "DIPG7Zim3_inVTScreen_noRT 1", i5 = "GCTCAGGA" },  # sheet name has a space
+  { id = "DIPG7Zim3_inVTScreen_noRT_2", i5 = "AGGAGTCC" },
+  { id = "DIPG7Zim3_inVTScreen_noRT_3", i5 = "CATGCCTA" },
+  { id = "DIPG7Zim3_inVTScreen_T0_1",   i5 = "GTAGAGAG" },
+  { id = "DIPG7Zim3_inVTScreen_T0_2",   i5 = "CCTCTCTG" },
+  { id = "DIPG7Zim3_inVTScreen_T0_3",   i5 = "AGCGTAGC" },
+]

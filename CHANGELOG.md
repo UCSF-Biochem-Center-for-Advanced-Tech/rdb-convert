@@ -1,0 +1,30 @@
+# Changelog
+
+## 0.2.0 (2026-12-09)
+
+### Added
+- Demultiplexing from a run TOML (`--config`, `--check`): read-structure templates
+  (`[lead:A-B]`, `{CONSTANT}`, `({A}|{B})`, `[i5:N]`, `[i7:N]`, `[ins]`, `?`), projects and
+  samples; per-sample FASTQ trimmed to the insert with bcl-convert-style index comments;
+  untrimmed Undetermined with reasons.
+- Full vs partial reads (3' adapter, or at least `min_adapter_overlap` bases of it, reached);
+  `partial_reads = include | exclude | separate`.
+- `index_required = unique | all | i5 | i7`; index search tolerant of SBX indels at slot edges.
+- `strands = "both"`: molecules read from either end via a derived reversed template;
+  `reverse_reads = revcomp | as_read`.
+- `i5_orientation` / `i7_orientation = "auto"`: decided from the first reads
+  (`--orientation-reads`), recorded in `Reports/index_orientation.tsv`.
+- Built-in structures: `TruSeq_dual`, `TruSeq_single`, `Nextera_dual`, `TruSeq_smallRNA`, with
+  `[i5:*]`/`[i7:*]` lengths from the samples.
+- `sheet2toml`: draft a run TOML from a BCL Convert sample sheet (v1 or v2) for review.
+- Reports: `Demultiplex_Stats.csv`, `demux_samples.tsv`, `undetermined.tsv`,
+  `structures.tsv`, `read_lengths.tsv` (1 bp histograms), `index_orientation.tsv`.
+- Multi-reader, in-order pipeline (readers, workers, writers): output byte-identical at any
+  thread count; about 15 M reads/s on a full run.
+- Examples: `demux_debug` (why reads were not assigned), `compare_fastq`.
+
+### Future
+- UMIs and cell barcodes (`[umi:N]`, `[cb:N]`).
+
+## 0.1.0
+- RDB to FASTQ conversion, bcl-convert-style naming; RDB block layout and device field fixes.

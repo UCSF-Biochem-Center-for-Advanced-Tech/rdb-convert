@@ -20,8 +20,16 @@ Library types seen so far:
 
 | Library | Read-1 constant | 3' constant before i7 | i7 |
 |---|---|---|---|
-| 10x Flex (ABLG01) | TruSeq R1 `ACACTCTTTCCCTACACGACGCTCTTCCGATCT` | GEX: TruSeq R2 `...CACGTCTGAACTCCAGTCAC`; GDO: `...TGGAATTCTCGGGTGCCAAGGAACTCCAGTCAC` | yes (10 bp) |
+| 10x Flex (ABLG01) | TruSeq R1 `ACACTCTTTCCCTACACGACGCTCTTCCGATCT` | GEX: small RNA R2 `TGGAATTCTCGGGTGCCAAGGAACTCCAGTCAC`; GDO: TruSeq R2 `AGATCGGAAGAGCACACGTCTGAACTCCAGTCAC` | yes (10 bp, as written in the sheet) |
 | Liu V3 dual guide | `CGCGTATCCCTTGGAGAACCACCTTGTTGG` | `GTTTAAGAGCTAAGCTGGAAACAGCCGGCCGC` | none |
+
+i5 orientation differs by project in the same run (R3, 1 M reads, exact matches): ABLG01's
+sheet i5 appears reverse-complemented in the reads (72,027 reads, none as written), Liu's appears
+as written (91,215 reads, none reverse-complemented). The facility's note: SBX reads i5 forward,
+not in the reverse-complement form used on the NovaSeq, so sheets written for the NovaSeq need
+reverse-complementing. Orientation is therefore set per project (or detected in the pre-scan),
+never per run. 3' adapter pairing checked the same way: GEX i7 preceded by small RNA R2 (3,950
+exact), GDO i7 by TruSeq R2 (192 exact); an earlier version of this table had them swapped.
 
 ## Pipeline
 
@@ -69,21 +77,115 @@ per sample, part numbers not aligned across samples).
 Not copied from morselle: R1/R2 pairing, single-gzip-member output and
 `--split`, which exist for Cell Ranger.
 
-## Worker strategy
+## Worker strategy (implemented, src/convert.rs)
 
-- Work unit: (RDB file, block). Blocks are self-contained, so one file can be
-  spread across threads; RDB decode is 2-bit unpacking, not gzip, so reading
-  is not the bottleneck.
-- Workers classify reads into per-worker, per-sample buffers (about 256 KB),
-  and keep per-worker stats merged at the end.
-- Output compression is the main cost (about 3 TB of gzip for a full run).
-  Compress outside any lock, as BGZF blocks, and write them in (file, block)
-  order through a small reorder buffer so reruns are byte-identical.
-- To benchmark: libdeflate vs zlib at level 1; buffer memory
-  (workers x samples x 256 KB).
+- Indexers (32 threads) read only block headers (4 KiB + read count), whole files in
+  parallel: a header read takes ~16 ms uncached on /slow-garfield and each one gives the next
+  block's position, so indexing one header after another set the pace of a whole run (EO run:
+  339 s with a single indexer, 76 s with 32).
+- A sequencer queues blocks in run order; readers (default 16) take a pooled buffer, then the
+  next block, and read it with one positioned read. All readers work on the next blocks the
+  writers need, so reading is parallel even within a file. (A first version gave each reader
+  its own file; with output in run order, only the reader of the earliest file could
+  progress.)
+- Workers (default all cores) format and BGZF-compress 8,192-read chunks with their own
+  libdeflate compressor. An orderer releases chunks in (input, block, chunk) order to writer
+  threads (default 8, each owning a group of output files). Output is byte-identical for any
+  thread counts.
+- Memory is a fixed pool of 2 block buffers per reader; a buffer returns once its last chunk is
+  written. Readers take a buffer before a block, so the earliest unfinished block always has
+  one: no deadlock.
+- Measured (256-core host, input on /slow-garfield, uncached):
+
+  | Run | Reads | Time | Rate | Peak memory |
+  |---|---|---|---|---|
+  | EO_Pool_2, to disk (62 GB output) | 1.17 B | 76 s | 15.4 M/s | 1.6 GB |
+  | PhiX_Ladder_USER (2.8 TB RDB), output discarded | 24.06 B | 19.9 min | 20.1 M/s | 7.6 GB |
+
+  The first version (one reader) ran at 1.5-2.5 M reads/s, about 3-4.5 h for the second run.
+- For demultiplexing, per-worker per-sample buffers (as in morselle) and per-sample BGZF pieces
+  sent through the same orderer.
 
 ## Validation baseline
 
 XOOS demux 1.2.0 with custom designs, 200k reads per library (scratchpad, not durable):
 ABLG 95.8% assigned (GEX 91.3%, GDO 4.5%); Liu 94.0% assigned across 9 samples.
 Also compare against CAT's i5 counts in each project README.
+
+## Conversion validated against XOOS (2026-12-09)
+
+Seven runs on /slow-garfield/roche (three EO runs processed by XOOS as duplex SBX-D; four
+2026-11-23 runs processed with YS):
+
+- Read totals from RDB headers equal XOOS `run_stats.tsv` `total_reads` for all seven runs
+  (695,773,335 to 29,241,179,327).
+- 84 RDBs (first, middle and last of each device, each run) converted with `--per-rdb` and
+  compared read by read with the matching XOOS `raw_failed` file: 1,056,631,430 XOOS reads,
+  every one present, identical (sequence and quality) and in the same order. Our extra reads
+  (0 for EO runs, 0.04-0.09% otherwise) are all >= 50 bp: the reads XOOS assigned to samples.
+- Whole runs through the pipeline give XOOS's totals exactly (EO_pool2_SLR 1,276,208,438;
+  EO_Pool_2 1,166,946,238; PhiX_Ladder_USER 24,061,319,678).
+- XOOS links for the EO runs were renumbered `input-links/PrimaryAnalysis_N.rdb`, device by
+  device (N = device x 368 + chunk); the pairing was recovered from read cycle and cell ids.
+
+## Demultiplexing (first version, 2026-12-09)
+
+Code: `src/template.rs` (template language), `src/config.rs` (run TOML, checks),
+`src/align.rs` (Myers bit-parallel matching), `src/demux.rs` (per-read calls and counts),
+`src/convert.rs` (workers write each read to its sample's file; same ordered pipeline, so
+output is byte-identical at any thread count). `examples/demux_debug.rs` explains unassigned
+reads.
+
+Rules as built:
+
+- Structure: each structure's 5' constants are searched in windows set by the elements before
+  them (the first within the lead range, +-3 bases slack). Fewest edits wins; a tie goes to the
+  structure whose indexes match, else `ambiguous_structure`.
+- Indexes: the slot is what lies between the constants around it. Each sample's index is
+  searched for within the slot widened by 2 bases each side (edit distance). Comparing the cut
+  slot directly lost ~20% of reads: an error at a junction moves a constant's end by 1-3 bases.
+- Full / partial: full if the 3' adapter is found after the insert start, or the read ends in
+  at least `min_adapter_overlap` (6) bases of it (one mismatch per 10 bases), or a later
+  constant (P7) is found. R3: ends in 1-4 adapter bases occur at chance rates, 6+ do not.
+- Error tolerance: SBX reads carry many errors in their first ~80 bases. At 10% of a constant's
+  length, a third of R3 reads had no structure; 20% (5') / 15% (3') halved that.
+- Undetermined reads are written untrimmed, with reasons counted.
+
+R3 results (16 whole RDBs, 636 M reads, 42.6 s, 15 M reads/s, 16.5 GB peak memory): 82.5%
+assigned. ABLG01: GEX 36.1%, GDO 1.7% of reads, about 79% full; GEX reads carry the small RNA
+R2 adapter (173,507 vs 60 in 800k reads), GDO TruSeq R2. Liu: 9 samples 3.4-6.4% each, about
+17.6% full: the insert is the whole dual-guide cassette (guide 1, a modified scaffold
+`GTTTCAGAGCTA...` in 63% of reads, guide 2, then `Liu_3p` about 300 bases in), so only long
+reads reach it. Unassigned: 14.7% no structure (5' too damaged or absent), 2.7% indexes off by
+2+ edits. A recurring ABLG i7-slot sequence (`GTTATGGGTG`, `TATGTTATGG`) matches no sample;
+worth checking whether a sample is missing from the sheet.
+
+### Reads from either end, and auto index orientation (2026-12-09)
+
+Two separate questions. *Index orientation* is about the sample sheet: is each index written
+as it appears in the read or reverse-complemented? `auto` decides per project and slot from
+the first 200k reads: for each read of the project's structure, does some sample's index match
+the slot as written, reverse-complemented, or both. It needs 100+ reads and a 5x margin, else
+it stops and asks. R3 with every slot on auto: ABLG01 i5 revcomp (0 vs 71,167 reads), ABLG01
+i7 as written (47,284 vs 5), Liu i5 as written (82,839 vs 9,800); output identical to the
+hand-set config; about 0.6 s extra.
+
+*Strands* is about the molecules: `strands = "both"` adds the reversed template (elements in
+reverse order, constants reverse-complemented, the lead kept first; constants on its new 5'
+side required and at the 5' error rate). Reads matching it are compared with reverse-
+complemented sample indexes and, by default, written reverse-complemented (header indexes
+too), so a sample's reads share a strand. The forward 3' side must describe the molecule to
+its end, since that is what such reads start with. R3 (P5-converted) has almost none: 19 of
+800k reads, and about 20 Undetermined reads start with P7.
+
+### Built-in structures and sample-sheet import (2026-12-09)
+
+Built-ins (`src/template.rs`, `builtin_structures`) cover TruSeq dual/single, Nextera dual and
+TruSeq small RNA, with index lengths from the project's samples. `sheet2toml` drafts a run TOML
+from a BCL Convert sheet for review; orientations are left `auto`. On R3 (ABLG01 rows as a v2
+sheet), the draft ran unchanged: auto chose i5 revcomp, i7 as written; GEX 31.2% / GDO 1.4% of
+reads, but GEX only 56% full because the built-in lists TruSeq R2 only, which is why the draft
+says to review the structure.
+
+Future: UMIs and cell barcodes (`[umi:N]`, `[cb:N]`), written to the read header.
+

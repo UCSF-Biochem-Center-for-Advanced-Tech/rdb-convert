@@ -1,5 +1,9 @@
-//! Roche SBX RDB conversion to FASTQ.
+pub mod align;
 pub mod bgzf;
+pub mod config;
 pub mod convert;
+pub mod demux;
 pub mod rdb;
 pub mod run;
+pub mod sheet;
+pub mod template;

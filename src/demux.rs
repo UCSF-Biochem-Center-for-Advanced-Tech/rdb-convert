@@ -1,0 +1,1014 @@
+//! Per-read demultiplexing: find the read structure, read the indexes, decide full or partial,
+//! assign a sample, trim.
+//!
+//! 1. 5' side, for each structure: find each constant in a window placed by the elements
+//!    before it (the first one within the lead range). An index is whatever lies between the
+//!    constants around it, so SBX insertions and deletions shift it without breaking it.
+//!    The structure with the fewest edits wins; ties go to the one whose indexes match.
+//! 2. 3' side: look for the 3' adapter anywhere after the insert start. Found, or a prefix of
+//!    at least `min_adapter_overlap` bases at the very end of the read: the read is **full**
+//!    and the insert ends there. Failing that, a later constant (e.g. P7) also marks the end.
+//!    Otherwise the read stopped inside the insert: **partial**.
+//! 3. Each sample's index is searched for within its slot, widened by `INDEX_WIDEN` bases
+//!    each side (constants' ends shift by a base or two when an error sits at the junction),
+//!    allowing the project's mismatches (edits); the best unique match wins, under the
+//!    project's `index_required` rule.
+//!
+//! With `strands = "both"` a structure's reversed template (the molecule read from its other
+//! end) is tried as well, as if it were one more structure; such reads have `reverse` set and
+//! their indexes are compared with the reverse complements of the samples' indexes.
+
+use std::ops::Range;
+
+use crate::align::{Pattern, revcomp};
+use crate::config::{Design, IndexRequired, Orientation, PartialReads, slot_ix};
+use crate::template::{Element, Slot, Template};
+
+/// Reads in which some sample's index was seen each way, for one auto (project, slot).
+#[derive(Debug, Clone)]
+pub struct OrientationVote {
+    pub project: usize,
+    pub slot: Slot,
+    /// Reads of the project's structure in which the slot was read.
+    pub reads: u64,
+    pub as_written: u64,
+    pub revcomp: u64,
+}
+
+impl OrientationVote {
+    /// The winner, if it is clear: at least 100 reads and 5x the other orientation.
+    pub fn decide(&self) -> Option<Orientation> {
+        let (a, r) = (self.as_written, self.revcomp);
+        if a >= 100 && a >= 5 * r {
+            Some(Orientation::AsWritten)
+        } else if r >= 100 && r >= 5 * a {
+            Some(Orientation::Revcomp)
+        } else {
+            None
+        }
+    }
+}
+
+/// Slack (bases) around where a constant is expected, for SBX insertions and deletions.
+const SLACK: usize = 3;
+/// Bases added each side of an index slot before searching it for a sample's index.
+const INDEX_WIDEN: usize = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reason {
+    Assigned,
+    NoStructure,
+    AmbiguousStructure,
+    IndexMissing,
+    NoIndexMatch,
+    IndexConflict,
+    IndexAmbiguous,
+}
+
+pub const REASONS: [Reason; 7] = [
+    Reason::Assigned,
+    Reason::NoStructure,
+    Reason::AmbiguousStructure,
+    Reason::IndexMissing,
+    Reason::NoIndexMatch,
+    Reason::IndexConflict,
+    Reason::IndexAmbiguous,
+];
+
+impl Reason {
+    pub fn name(self) -> &'static str {
+        match self {
+            Reason::Assigned => "assigned",
+            Reason::NoStructure => "no_structure",
+            Reason::AmbiguousStructure => "ambiguous_structure",
+            Reason::IndexMissing => "index_missing",
+            Reason::NoIndexMatch => "no_index_match",
+            Reason::IndexConflict => "index_conflict",
+            Reason::IndexAmbiguous => "index_ambiguous",
+        }
+    }
+    pub fn describe(self) -> &'static str {
+        match self {
+            Reason::Assigned => "assigned to a sample",
+            Reason::NoStructure => "no read structure's 5' constants found",
+            Reason::AmbiguousStructure => "two structures fit equally well",
+            Reason::IndexMissing => "a required index was not read (read too short)",
+            Reason::NoIndexMatch => "indexes match no sample",
+            Reason::IndexConflict => "i5 and i7 match different samples",
+            Reason::IndexAmbiguous => "indexes match two samples equally well",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct Five {
+    insert_start: usize,
+    lead: usize,
+    idx: [Option<Range<usize>>; 2],
+    edits: u32,
+    /// Which alternative the last constant before the insert matched (for reversed templates
+    /// this is the 3' adapter).
+    last_alt: Option<u8>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Three {
+    insert_end: usize,
+    full: bool,
+    idx: [Option<Range<usize>>; 2],
+    /// Which 3' adapter alternative was seen.
+    alt: Option<u8>,
+}
+
+/// What happened to one read.
+#[derive(Debug, Clone)]
+pub struct Call {
+    pub reason: Reason,
+    pub structure: Option<usize>,
+    pub sample: Option<usize>,
+    pub full: bool,
+    pub insert: Range<usize>,
+    pub lead: usize,
+    pub idx: [Option<Range<usize>>; 2],
+    /// Total index edit distance of the assignment.
+    pub dist: u32,
+    /// Slots the assignment used.
+    pub used: [bool; 2],
+    /// Which 3' adapter alternative was seen (index into the forward template's alternatives).
+    pub alt: Option<u8>,
+    /// Matched the structure's reversed template (read from the other end).
+    pub reverse: bool,
+}
+
+fn find_alts(
+    alts: &[crate::template::Constant],
+    read: &[u8],
+    lo: usize,
+    hi: usize,
+) -> Option<(crate::align::Hit, u8)> {
+    let (lo, hi) = (lo.min(read.len()), hi.min(read.len()));
+    if hi <= lo {
+        return None;
+    }
+    let mut best: Option<(crate::align::Hit, u8)> = None;
+    for (i, a) in alts.iter().enumerate() {
+        if let Some(mut h) = a.pattern.find(&read[lo..hi], a.max_edits) {
+            h.start += lo;
+            h.end += lo;
+            let better = match &best {
+                None => true,
+                Some((b, _)) => (h.edits, h.start) < (b.edits, b.start),
+            };
+            if better {
+                best = Some((h, i as u8));
+            }
+        }
+    }
+    best
+}
+
+fn alt_len(alts: &[crate::template::Constant]) -> usize {
+    alts[0].pattern.len()
+}
+
+fn alt_k(alts: &[crate::template::Constant]) -> usize {
+    alts.iter().map(|a| a.max_edits as usize).max().unwrap_or(0)
+}
+
+fn parse_five(t: &Template, read: &[u8]) -> Option<Five> {
+    let (lead_min, lead_max) = t.lead().unwrap_or((0, 0));
+    let mut f = Five::default();
+    let mut cur = 0usize;
+    let mut first = true;
+    let mut pending: Option<(usize, usize)> = None; // (slot ix, len)
+    for e in &t.five {
+        match e {
+            Element::Lead { .. } | Element::Insert => {}
+            Element::Index { slot, len } => pending = Some((slot_ix(*slot), *len)),
+            Element::Fixed { alts, optional } => {
+                let (m, k) = (alt_len(alts), alt_k(alts));
+                let gap = pending.map_or(0, |p| p.1);
+                let (lo, hi) = if first {
+                    (lead_min.saturating_sub(SLACK), lead_max + m + k + SLACK)
+                } else {
+                    ((cur + gap).saturating_sub(SLACK), cur + gap + m + k + SLACK)
+                };
+                match find_alts(alts, read, lo, hi) {
+                    Some((h, alt)) => {
+                        if let Some((s, _)) = pending.take() {
+                            f.idx[s] = Some(cur..h.start.max(cur));
+                        }
+                        if first {
+                            f.lead = h.start;
+                        }
+                        f.edits += h.edits;
+                        f.last_alt = Some(alt);
+                        cur = h.end;
+                    }
+                    None if *optional && !first => {
+                        f.last_alt = None;
+                        if let Some((s, n)) = pending.take() {
+                            f.idx[s] = Some(cur..cur + n);
+                        }
+                        cur += gap + m;
+                        if cur > read.len() {
+                            return None;
+                        }
+                    }
+                    None => return None,
+                }
+                first = false;
+            }
+        }
+    }
+    if let Some((s, n)) = pending {
+        if cur + n > read.len() {
+            return None;
+        }
+        f.idx[s] = Some(cur..cur + n);
+        cur += n;
+    }
+    f.insert_start = cur;
+    Some(f)
+}
+
+fn parse_three(t: &Template, read: &[u8], start: usize, min_overlap: usize) -> Three {
+    let len = read.len();
+    let mut th = Three {
+        insert_end: len,
+        full: false,
+        ..Default::default()
+    };
+    let Some(Element::Fixed { alts, .. }) = t.three.first() else {
+        th.full = true; // no 3' element: nothing to tell full from partial
+        return th;
+    };
+    // 1. The 3' adapter itself, anywhere after the insert start.
+    if let Some((h, alt)) = find_alts(alts, read, start, len) {
+        th.insert_end = h.start;
+        th.full = true;
+        th.alt = Some(alt);
+        walk_after(t, read, h.end, &mut th);
+        return th;
+    }
+    // 2. A prefix of it at the very end of the read.
+    let tail = &read[start..];
+    let mut best: Option<(usize, u8)> = None;
+    for (i, a) in alts.iter().enumerate() {
+        if let Some(k) = a.pattern.end_overlap(tail, min_overlap)
+            && best.is_none_or(|b| k > b.0)
+        {
+            best = Some((k, i as u8));
+        }
+    }
+    if let Some((k, alt)) = best {
+        th.insert_end = len - k;
+        th.full = true;
+        th.alt = Some(alt);
+        return th;
+    }
+    // 3. A later constant (adapter damaged beyond recognition): work back from it.
+    let mut before = alt_len(alts);
+    for (p, e) in t.three.iter().enumerate().skip(1) {
+        match e {
+            Element::Index { len: n, .. } => before += n,
+            Element::Fixed { alts: later, .. } => {
+                if let Some((h, _)) = find_alts(later, read, start, len) {
+                    th.full = true;
+                    th.insert_end = h.start.saturating_sub(before).max(start);
+                    if let Some(Element::Index { slot, len: n }) = t.three.get(p - 1) {
+                        th.idx[slot_ix(*slot)] = Some(h.start.saturating_sub(*n)..h.start);
+                    }
+                    return th;
+                }
+                before += alt_len(later);
+            }
+            _ => {}
+        }
+    }
+    th
+}
+
+/// Read the 3' elements after the adapter (indexes between constants).
+fn walk_after(t: &Template, read: &[u8], mut cur: usize, th: &mut Three) {
+    let len = read.len();
+    let mut pending: Option<(usize, usize)> = None;
+    for e in t.three.iter().skip(1) {
+        match e {
+            Element::Index { slot, len: n } => pending = Some((slot_ix(*slot), *n)),
+            Element::Fixed { alts, .. } => {
+                let (m, k) = (alt_len(alts), alt_k(alts));
+                let gap = pending.map_or(0, |p| p.1);
+                let lo = (cur + gap).saturating_sub(SLACK);
+                match find_alts(alts, read, lo, cur + gap + m + k + SLACK) {
+                    Some((h, _)) => {
+                        if let Some((s, _)) = pending.take() {
+                            th.idx[s] = Some(cur..h.start.max(cur));
+                        }
+                        cur = h.end;
+                    }
+                    None => break,
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some((s, n)) = pending
+        && cur + n <= len
+    {
+        th.idx[s] = Some(cur..cur + n);
+    }
+}
+
+/// Everything needed to classify reads; shared by all workers.
+pub struct Demuxer {
+    pub design: Design,
+    /// How auto orientations were decided (empty if none).
+    pub votes: Vec<OrientationVote>,
+}
+
+impl Demuxer {
+    pub fn new(design: Design) -> Self {
+        Demuxer {
+            design,
+            votes: Vec::new(),
+        }
+    }
+
+    /// Resolve auto orientations from `reads` (a sample from the start of the run).
+    pub fn with_auto_orientation(design: Design, reads: &[Vec<u8>]) -> anyhow::Result<Self> {
+        let probe = Demuxer::new(design);
+        let mut votes = probe.orientation_votes(&[]);
+        let parts: Vec<Vec<OrientationVote>> = std::thread::scope(|sc| {
+            let probe = &probe;
+            let handles: Vec<_> = reads
+                .chunks(8192)
+                .map(|c| sc.spawn(move || probe.orientation_votes(c)))
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for part in parts {
+            for (v, p) in votes.iter_mut().zip(part) {
+                v.reads += p.reads;
+                v.as_written += p.as_written;
+                v.revcomp += p.revcomp;
+            }
+        }
+        if votes.is_empty() {
+            return Ok(probe);
+        }
+        let d = &probe.design;
+        let mut choices = Vec::new();
+        let mut bad = Vec::new();
+        for v in &votes {
+            let what = format!(
+                "{} {}: {} reads read the slot; a sample index matched as written in {}, \
+                 reverse-complemented in {}",
+                d.projects[v.project].name,
+                v.slot.name(),
+                v.reads,
+                v.as_written,
+                v.revcomp
+            );
+            match v.decide() {
+                Some(o) => choices.push((v.project, v.slot, o)),
+                None => bad.push(what),
+            }
+        }
+        anyhow::ensure!(
+            bad.is_empty(),
+            "cannot tell the index orientation (need 100+ reads and 5x the other way); set \
+             it in the TOML:\n  {}",
+            bad.join("\n  ")
+        );
+        let design = d.resolve_orientation(&choices)?;
+        Ok(Demuxer { design, votes })
+    }
+
+    fn assign(
+        &self,
+        st: usize,
+        rev: bool,
+        read: &[u8],
+        idx: &[Option<Range<usize>>; 2],
+    ) -> (Reason, Option<usize>, u32, [bool; 2]) {
+        let d = &self.design;
+        let widen = |r: &Range<usize>| {
+            &read[r.start.saturating_sub(INDEX_WIDEN)..(r.end + INDEX_WIDEN).min(read.len())]
+        };
+        let obs: [Option<&[u8]>; 2] = [idx[0].as_ref().map(widen), idx[1].as_ref().map(widen)];
+        let mut best: Option<(u32, usize, [bool; 2])> = None;
+        let mut tie = false;
+        let mut missing = false;
+        let mut matched_on = [false; 2]; // some sample matched on this slot alone
+        let mut matched_sample = [usize::MAX; 2];
+        let mut conflict = false;
+        for &si in &d.structures[st].samples {
+            let s = &d.samples[si];
+            let mut dist = [None::<u32>; 2];
+            let patterns = if rev {
+                &s.index_pattern_rc
+            } else {
+                &s.index_pattern
+            };
+            for k in 0..2 {
+                if let (Some(bc), Some(o)) = (&patterns[k], obs[k]) {
+                    let x = bc.best(o);
+                    if x <= s.mismatches {
+                        matched_on[k] = true;
+                        matched_sample[k] = si;
+                    }
+                    dist[k] = Some(x);
+                }
+            }
+            let ok = |k: usize| dist[k].is_some_and(|x| x <= s.mismatches);
+            let has = |k: usize| s.index[k].is_some();
+            let seen = |k: usize| dist[k].is_some();
+            let (pass, used) = match s.index_required {
+                IndexRequired::I5 => (ok(0), [true, false]),
+                IndexRequired::I7 => (ok(1), [false, true]),
+                IndexRequired::All => {
+                    let all_seen = (0..2).all(|k| !has(k) || seen(k));
+                    let all_ok = (0..2).all(|k| !has(k) || ok(k));
+                    if !all_seen && (0..2).all(|k| !seen(k) || ok(k)) {
+                        missing = true;
+                    }
+                    (all_seen && all_ok, [has(0), has(1)])
+                }
+                IndexRequired::Unique => {
+                    let any_seen = (0..2).any(|k| has(k) && seen(k));
+                    let seen_ok = (0..2).all(|k| !(has(k) && seen(k)) || ok(k));
+                    let all_seen = (0..2).all(|k| !has(k) || seen(k));
+                    let alone = (0..2).any(|k| has(k) && seen(k) && s.alone_on[k]);
+                    let pass = any_seen && seen_ok && (all_seen || alone);
+                    if any_seen && seen_ok && !pass {
+                        missing = true;
+                    }
+                    if !any_seen {
+                        missing = true;
+                    }
+                    (pass, [has(0) && seen(0), has(1) && seen(1)])
+                }
+            };
+            if pass {
+                let total: u32 = (0..2).filter(|&k| used[k]).filter_map(|k| dist[k]).sum();
+                match best {
+                    Some((b, _, _)) if total == b => tie = true,
+                    Some((b, _, _)) if total > b => {}
+                    _ => {
+                        best = Some((total, si, used));
+                        tie = false;
+                    }
+                }
+            }
+        }
+        if matched_on[0] && matched_on[1] && matched_sample[0] != matched_sample[1] {
+            conflict = true;
+        }
+        match best {
+            Some(_) if tie => (Reason::IndexAmbiguous, None, 0, [false; 2]),
+            Some((dist, si, used)) => (Reason::Assigned, Some(si), dist, used),
+            None if conflict => (Reason::IndexConflict, None, 0, [false; 2]),
+            None if missing => (Reason::IndexMissing, None, 0, [false; 2]),
+            None => (Reason::NoIndexMatch, None, 0, [false; 2]),
+        }
+    }
+
+    /// Every (structure, reversed?, 5' parse) whose 5' side fits with the fewest edits.
+    fn locate(&self, read: &[u8]) -> Vec<(usize, bool, Five)> {
+        let d = &self.design;
+        let mut cands: Vec<(usize, bool, Five)> = Vec::new();
+        for (i, s) in d.structures.iter().enumerate() {
+            if let Some(f) = parse_five(&s.template, read) {
+                cands.push((i, false, f));
+            }
+            if let Some(r) = &s.reverse
+                && let Some(f) = parse_five(r, read)
+            {
+                cands.push((i, true, f));
+            }
+        }
+        if let Some(min_edits) = cands.iter().map(|c| c.2.edits).min() {
+            cands.retain(|c| c.2.edits == min_edits);
+        }
+        cands
+    }
+
+    /// Classify one read (bases as ASCII).
+    pub fn classify(&self, read: &[u8]) -> Call {
+        let d = &self.design;
+        let none = Call {
+            reason: Reason::NoStructure,
+            structure: None,
+            sample: None,
+            full: false,
+            insert: 0..read.len(),
+            lead: 0,
+            idx: [None, None],
+            dist: 0,
+            used: [false; 2],
+            alt: None,
+            reverse: false,
+        };
+        let cands = self.locate(read);
+        if cands.is_empty() {
+            return none;
+        }
+        let mut calls: Vec<Call> = cands
+            .into_iter()
+            .map(|(st, rev, five)| {
+                let s = &d.structures[st];
+                let t = if rev {
+                    s.reverse.as_ref().unwrap()
+                } else {
+                    &s.template
+                };
+                let three = parse_three(t, read, five.insert_start, s.min_adapter_overlap);
+                let idx = [
+                    five.idx[0].clone().or(three.idx[0].clone()),
+                    five.idx[1].clone().or(three.idx[1].clone()),
+                ];
+                let (reason, sample, dist, used) = self.assign(st, rev, read, &idx);
+                Call {
+                    reason,
+                    structure: Some(st),
+                    sample,
+                    full: three.full,
+                    insert: five.insert_start..three.insert_end.max(five.insert_start),
+                    lead: five.lead,
+                    idx,
+                    dist,
+                    used,
+                    // Reversed: the forward 3' adapter is the last constant before the insert.
+                    alt: if rev { five.last_alt } else { three.alt },
+                    reverse: rev,
+                }
+            })
+            .collect();
+        if calls.len() == 1 {
+            return calls.pop().unwrap();
+        }
+        let assigned: Vec<usize> = (0..calls.len())
+            .filter(|&i| calls[i].reason == Reason::Assigned)
+            .collect();
+        if assigned.len() == 1 {
+            return calls.swap_remove(assigned[0]);
+        }
+        Call {
+            reason: Reason::AmbiguousStructure,
+            ..none
+        }
+    }
+
+    /// For each auto-orientation (project, slot), count reads in which some sample of the
+    /// project has its index as written / reverse-complemented within the project's
+    /// mismatches. Indexes are compared in the forward template's orientation.
+    pub fn orientation_votes(&self, reads: &[Vec<u8>]) -> Vec<OrientationVote> {
+        let d = &self.design;
+        let slots = d.auto_slots();
+        let pats: Vec<Vec<(Pattern, Pattern)>> = slots
+            .iter()
+            .map(|&(p, slot)| {
+                let k = slot_ix(slot);
+                d.samples
+                    .iter()
+                    .filter(|s| s.project == p)
+                    .filter_map(|s| s.sheet_index[k].as_ref())
+                    .map(|x| {
+                        let x = x.to_ascii_uppercase().into_bytes();
+                        (Pattern::new(&x), Pattern::new(&revcomp(&x)))
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut votes: Vec<OrientationVote> = slots
+            .iter()
+            .map(|&(project, slot)| OrientationVote {
+                project,
+                slot,
+                reads: 0,
+                as_written: 0,
+                revcomp: 0,
+            })
+            .collect();
+        let mut window = Vec::new();
+        for read in reads {
+            for (st, rev, five) in self.locate(read) {
+                let s = &d.structures[st];
+                let t = if rev {
+                    s.reverse.as_ref().unwrap()
+                } else {
+                    &s.template
+                };
+                let three = parse_three(t, read, five.insert_start, s.min_adapter_overlap);
+                for (n, &(p, slot)) in slots.iter().enumerate() {
+                    if d.projects[p].structure != st {
+                        continue;
+                    }
+                    let k = slot_ix(slot);
+                    let Some(r) = five.idx[k].clone().or(three.idx[k].clone()) else {
+                        continue;
+                    };
+                    let w = &read
+                        [r.start.saturating_sub(INDEX_WIDEN)..(r.end + INDEX_WIDEN).min(read.len())];
+                    window.clear();
+                    if rev {
+                        window.extend(revcomp(w));
+                    } else {
+                        window.extend_from_slice(w);
+                    }
+                    let mm = d.projects[p].mismatches;
+                    let v = &mut votes[n];
+                    v.reads += 1;
+                    v.as_written += pats[n].iter().any(|x| x.0.best(&window) <= mm) as u64;
+                    v.revcomp += pats[n].iter().any(|x| x.1.best(&window) <= mm) as u64;
+                }
+            }
+        }
+        votes
+    }
+
+    /// Output bins: 0 = Undetermined, then each sample's main bin, then partial bins.
+    pub fn bins(&self) -> Vec<Bin> {
+        let mut v = vec![Bin {
+            sample: None,
+            partial: false,
+        }];
+        for i in 0..self.design.samples.len() {
+            v.push(Bin {
+                sample: Some(i),
+                partial: false,
+            });
+        }
+        for (i, s) in self.design.samples.iter().enumerate() {
+            if s.partial_reads == PartialReads::Separate {
+                v.push(Bin {
+                    sample: Some(i),
+                    partial: true,
+                });
+            }
+        }
+        v
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Bin {
+    pub sample: Option<usize>,
+    pub partial: bool,
+}
+
+/// Longest lead length tracked separately in the histogram (longer ones share the last bin).
+pub const LEAD_BINS: usize = 16;
+
+#[derive(Debug, Clone, Default)]
+pub struct SampleStats {
+    pub reads: u64,
+    pub full: u64,
+    pub partial: u64,
+    pub written: u64,
+    pub written_bases: u64,
+    pub too_short: u64,
+    pub partial_not_written: u64,
+    pub perfect: u64,
+    pub one_mismatch: u64,
+    pub two_plus: u64,
+    pub by_all: u64,
+    pub by_i5_only: u64,
+    pub by_i7_only: u64,
+    /// Full reads whose 3' adapter is the one the sample declares / another / unknown.
+    pub adapter_expected: u64,
+    pub adapter_other: u64,
+    pub insert_bases: u64,
+    /// Reads that matched the reversed template.
+    pub reverse: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct StructureStats {
+    /// Reads whose best structure this is (assigned or not).
+    pub reads: u64,
+    pub assigned: u64,
+    pub full: u64,
+    pub partial: u64,
+    pub reverse: u64,
+    pub lead: [u64; LEAD_BINS + 1],
+}
+
+/// 1 bp read-length histograms; index 0 = partial, 1 = full.
+#[derive(Debug, Clone, Default)]
+pub struct LenHist {
+    /// Length as sequenced.
+    pub raw: [Vec<u64>; 2],
+    /// Insert length (what is written when trimming).
+    pub trimmed: [Vec<u64>; 2],
+}
+
+fn bump(v: &mut Vec<u64>, len: usize) {
+    if v.len() <= len {
+        v.resize(len + 1, 0);
+    }
+    v[len] += 1;
+}
+
+fn add_into(a: &mut Vec<u64>, b: &[u64]) {
+    if a.len() < b.len() {
+        a.resize(b.len(), 0);
+    }
+    for (x, y) in a.iter_mut().zip(b) {
+        *x += y;
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DemuxStats {
+    pub samples: Vec<SampleStats>,
+    /// One per sample, then one for Undetermined (raw only, in `raw[0]`).
+    pub lengths: Vec<LenHist>,
+    pub structures: Vec<StructureStats>,
+    pub reasons: [u64; REASONS.len()],
+    pub undetermined_written: u64,
+    pub undetermined_too_short: u64,
+}
+
+impl DemuxStats {
+    pub fn new(d: &Design) -> Self {
+        DemuxStats {
+            samples: vec![SampleStats::default(); d.samples.len()],
+            lengths: vec![LenHist::default(); d.samples.len() + 1],
+            structures: vec![StructureStats::default(); d.structures.len()],
+            ..Default::default()
+        }
+    }
+
+    pub fn merge(&mut self, o: &DemuxStats) {
+        for (a, b) in self.samples.iter_mut().zip(&o.samples) {
+            a.reads += b.reads;
+            a.full += b.full;
+            a.partial += b.partial;
+            a.written += b.written;
+            a.written_bases += b.written_bases;
+            a.too_short += b.too_short;
+            a.partial_not_written += b.partial_not_written;
+            a.perfect += b.perfect;
+            a.one_mismatch += b.one_mismatch;
+            a.two_plus += b.two_plus;
+            a.by_all += b.by_all;
+            a.by_i5_only += b.by_i5_only;
+            a.by_i7_only += b.by_i7_only;
+            a.adapter_expected += b.adapter_expected;
+            a.adapter_other += b.adapter_other;
+            a.insert_bases += b.insert_bases;
+            a.reverse += b.reverse;
+        }
+        for (a, b) in self.structures.iter_mut().zip(&o.structures) {
+            a.reads += b.reads;
+            a.assigned += b.assigned;
+            a.full += b.full;
+            a.partial += b.partial;
+            a.reverse += b.reverse;
+            for (x, y) in a.lead.iter_mut().zip(&b.lead) {
+                *x += y;
+            }
+        }
+        for (a, b) in self.lengths.iter_mut().zip(&o.lengths) {
+            for k in 0..2 {
+                add_into(&mut a.raw[k], &b.raw[k]);
+                add_into(&mut a.trimmed[k], &b.trimmed[k]);
+            }
+        }
+        for (a, b) in self.reasons.iter_mut().zip(&o.reasons) {
+            *a += b;
+        }
+        self.undetermined_written += o.undetermined_written;
+        self.undetermined_too_short += o.undetermined_too_short;
+    }
+
+    /// Count a call (not the writing: see the worker). `read_len` is the untrimmed length.
+    pub fn count(&mut self, d: &Design, c: &Call, read_len: usize) {
+        match c.sample {
+            Some(si) => {
+                let h = &mut self.lengths[si];
+                bump(&mut h.raw[c.full as usize], read_len);
+                bump(&mut h.trimmed[c.full as usize], c.insert.len());
+            }
+            None => bump(&mut self.lengths[d.samples.len()].raw[0], read_len),
+        }
+        let ri = REASONS.iter().position(|r| *r == c.reason).unwrap();
+        self.reasons[ri] += 1;
+        if let Some(st) = c.structure {
+            let s = &mut self.structures[st];
+            s.reads += 1;
+            if c.full {
+                s.full += 1;
+            } else {
+                s.partial += 1;
+            }
+            s.lead[c.lead.min(LEAD_BINS)] += 1;
+            s.reverse += c.reverse as u64;
+        }
+        if let Some(si) = c.sample {
+            if let Some(st) = c.structure {
+                self.structures[st].assigned += 1;
+            }
+            let s = &mut self.samples[si];
+            s.reads += 1;
+            if c.full {
+                s.full += 1;
+            } else {
+                s.partial += 1;
+            }
+            match c.dist {
+                0 => s.perfect += 1,
+                1 => s.one_mismatch += 1,
+                _ => s.two_plus += 1,
+            }
+            let defined = [
+                d.samples[si].index[0].is_some(),
+                d.samples[si].index[1].is_some(),
+            ];
+            if c.used == defined {
+                s.by_all += 1;
+            } else if c.used[0] {
+                s.by_i5_only += 1;
+            } else {
+                s.by_i7_only += 1;
+            }
+            if c.full
+                && let (Some(want), Some(alt), Some(Element::Fixed { alts, .. })) = (
+                    &d.samples[si].adapter_3p,
+                    c.alt,
+                    d.structures[c.structure.unwrap()].template.three.first(),
+                )
+            {
+                if alts[alt as usize].name == *want {
+                    s.adapter_expected += 1;
+                } else {
+                    s.adapter_other += 1;
+                }
+            }
+            s.insert_bases += c.insert.len() as u64;
+            s.reverse += c.reverse as u64;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn design() -> Design {
+        Design::load(
+            &Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("docs/examples/20261123_SEQ1022_Q1_R3.rdb-convert.toml"),
+        )
+        .unwrap()
+    }
+
+    const P5: &str = "AATGATACGGCGACCACCGAGATCTACAC";
+    const R1: &str = "ACACTCTTTCCCTACACGACGCTCTTCCGATCT";
+    const SRNA: &str = "TGGAATTCTCGGGTGCCAAGGAACTCCAGTCAC";
+    const TS2: &str = "AGATCGGAAGAGCACACGTCTGAACTCCAGTCAC";
+    const P7RC: &str = "ATCTCGTATGCCGTCTTCTGCTTG";
+    const LIU1: &str = "CGCGTATCCCTTGGAGAACCACCTTGTTGG";
+    const INSERT: &str = "GATTACAGATTACAGATTACACCCGGGTTTAAACCCGGGTTTAAAGGG";
+
+    #[test]
+    fn full_gex_read() {
+        let dm = Demuxer::new(design());
+        // GEX: i5 sheet AACGATAACA -> read TGTTATCGTT; i7 GTCACGGGTG as written.
+        let read = format!("CAACAA{P5}TGTTATCGTT{R1}{INSERT}{SRNA}GTCACGGGTG{P7RC}");
+        let c = dm.classify(read.as_bytes());
+        assert_eq!(c.reason, Reason::Assigned);
+        assert_eq!(dm.design.samples[c.sample.unwrap()].id, "ABLG01_GEX");
+        assert!(c.full);
+        assert_eq!(&read[c.insert.clone()], INSERT);
+        assert_eq!(c.lead, 6);
+        assert_eq!(c.used, [true, true]);
+        assert_eq!(c.dist, 0);
+    }
+
+    #[test]
+    fn partial_read_assigned_from_i5() {
+        let dm = Demuxer::new(design());
+        let read = format!("AACAA{P5}ATTGACAGTC{R1}{INSERT}");
+        // GDO i5 sheet ATTGACAGTC -> read GACTGTCAAT; this read carries the sheet form: no match
+        let c = dm.classify(read.as_bytes());
+        assert_eq!(c.reason, Reason::NoIndexMatch);
+        let read = format!("AACAA{P5}GACTGTCAAT{R1}{INSERT}");
+        let c = dm.classify(read.as_bytes());
+        assert_eq!(c.reason, Reason::Assigned);
+        assert_eq!(dm.design.samples[c.sample.unwrap()].id, "ABLG01_GDO");
+        assert!(!c.full);
+        assert_eq!(c.used, [true, false]);
+        assert_eq!(&read[c.insert.clone()], INSERT);
+    }
+
+    #[test]
+    fn adapter_prefix_at_end_makes_it_full() {
+        let dm = Demuxer::new(design());
+        let read = format!("CAACAA{P5}GACTGTCAAT{R1}{INSERT}{}", &TS2[..8]);
+        let c = dm.classify(read.as_bytes());
+        assert!(c.full);
+        assert_eq!(&read[c.insert.clone()], INSERT);
+        let read = format!("CAACAA{P5}GACTGTCAAT{R1}{INSERT}{}", &TS2[..4]);
+        let c = dm.classify(read.as_bytes());
+        assert!(!c.full);
+    }
+
+    #[test]
+    fn liu_with_indels_and_conflicts() {
+        let dm = Demuxer::new(design());
+        // RT_2 CTAGTACG, with one base deleted from P5 and one inserted in the index.
+        let mut p5 = P5.to_string();
+        p5.remove(12);
+        let read = format!("AACAA{p5}CTAGGTACG{LIU1}{INSERT}");
+        let c = dm.classify(read.as_bytes());
+        assert_eq!(c.reason, Reason::Assigned);
+        assert_eq!(
+            dm.design.samples[c.sample.unwrap()].id,
+            "DIPG7Zim3_inVTScreen_RT_2"
+        );
+        assert_eq!(c.dist, 1);
+        // GEX i5 with GDO i7: conflict.
+        let read = format!("CAACAA{P5}TGTTATCGTT{R1}{INSERT}{TS2}CACCGCACCA{P7RC}");
+        assert_eq!(dm.classify(read.as_bytes()).reason, Reason::IndexConflict);
+        // Junk.
+        assert_eq!(dm.classify(INSERT.as_bytes()).reason, Reason::NoStructure);
+    }
+
+    fn r3_with(edit: impl Fn(String) -> String) -> Design {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("docs/examples/20261123_SEQ1022_Q1_R3.rdb-convert.toml");
+        let text = edit(std::fs::read_to_string(&p).unwrap());
+        Design::parse(&text, &p).unwrap()
+    }
+
+    fn rc(s: &str) -> String {
+        String::from_utf8(revcomp(s.as_bytes())).unwrap()
+    }
+
+    #[test]
+    fn reads_from_the_p7_end() {
+        let forward_only = Demuxer::new(design());
+        let both = Demuxer::new(r3_with(|t| {
+            t.replace(
+                "[structures.TruSeq_dual]\n",
+                "[structures.TruSeq_dual]\nstrands = \"both\"\n",
+            )
+        }));
+        assert!(both.design.structures[0].reverse.is_some());
+        // GEX molecule read from P7: P7, i7 (rc of GTCACGGGTG), rc(small RNA R2), rc(insert),
+        // rc(R1), rc(i5 as in forward reads, TGTTATCGTT), rc(P5).
+        let molecule = format!("{P5}TGTTATCGTT{R1}{INSERT}{SRNA}GTCACGGGTG{P7RC}");
+        let read = format!("CAACAA{}", rc(&molecule));
+        assert_eq!(
+            forward_only.classify(read.as_bytes()).reason,
+            Reason::NoStructure
+        );
+        let c = both.classify(read.as_bytes());
+        assert_eq!(c.reason, Reason::Assigned);
+        assert!(c.reverse && c.full);
+        assert_eq!(both.design.samples[c.sample.unwrap()].id, "ABLG01_GEX");
+        assert_eq!(&read[c.insert.clone()], rc(INSERT));
+        assert_eq!(c.used, [true, true]);
+        // The 3' adapter seen is reported against the forward alternatives: SmallRNA_R2 = 1.
+        assert_eq!(c.alt, Some(1));
+        // Partial from the P7 end: stops inside the insert; i7 alone identifies GEX.
+        let read = format!("CAACAA{}", &rc(&molecule)[..120]);
+        let c = both.classify(read.as_bytes());
+        assert_eq!(c.reason, Reason::Assigned);
+        assert!(c.reverse && !c.full);
+        assert_eq!(c.used, [false, true]);
+        // Forward reads are unaffected.
+        let c = both.classify(format!("CAACAA{molecule}").as_bytes());
+        assert!(!c.reverse && c.full);
+    }
+
+    #[test]
+    fn auto_orientation() {
+        let d = r3_with(|t| {
+            t.replace("i5_orientation = \"revcomp\"", "i5_orientation = \"auto\"")
+                .replace("i5_orientation = \"as_written\"", "i5_orientation = \"auto\"")
+        });
+        assert!(d.unresolved);
+        assert_eq!(d.auto_slots().len(), 2);
+        // Reads as they really are: ABLG i5 reverse-complemented, Liu i5 as written.
+        let mut reads = Vec::new();
+        for _ in 0..150 {
+            reads.push(format!("CAACAA{P5}TGTTATCGTT{R1}{INSERT}").into_bytes());
+            reads.push(format!("CAACAA{P5}CTAGTACG{LIU1}{INSERT}").into_bytes());
+        }
+        let dm = Demuxer::with_auto_orientation(d.clone(), &reads).unwrap();
+        assert!(!dm.design.unresolved);
+        let o = |name: &str| {
+            dm.design.projects.iter().find(|p| p.name == name).unwrap().orientation[0]
+        };
+        assert_eq!(o("ABLG01"), Orientation::Revcomp);
+        assert_eq!(o("V3-Liu-Lab"), Orientation::AsWritten);
+        assert_eq!(dm.design.samples[0].index[0].as_deref(), Some(b"TGTTATCGTT".as_slice()));
+        // Too few reads: refuse rather than guess.
+        assert!(Demuxer::with_auto_orientation(d, &reads[..20]).is_err());
+    }
+}

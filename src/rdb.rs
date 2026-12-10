@@ -26,7 +26,7 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use std::fs::File;
-use std::io::{BufReader, ErrorKind, Read};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::Path;
 
 const MAGIC: &[u8; 4] = b".rdb";
@@ -184,6 +184,11 @@ impl Block {
         self.count == 0
     }
 
+    /// Give back the data buffer so it can be reused for another block.
+    pub fn into_data(self) -> Vec<u8> {
+        self.data
+    }
+
     pub fn read(&self, i: usize) -> Result<SbxRead<'_>> {
         let start = u32_at(&self.data, self.offsets_at + 4 * i) as usize;
         let end = u32_at(&self.data, self.offsets_at + 4 * (i + 1)) as usize;
@@ -243,44 +248,128 @@ impl SbxRead<'_> {
     }
 }
 
-/// Read name prefix `{date}:{instrument}:{queue}:{run}:{cycle}` from the run name
-/// (`20261123_SEQ1022_Q1_R3_...`).
-pub fn name_prefix(h: &BlockHeader) -> String {
-    let parts: Vec<&str> = h.run_name.splitn(5, '_').collect();
-    let first4 = parts.iter().take(4).copied().collect::<Vec<_>>().join(":");
-    format!("{first4}:{}", h.cycle_id)
+/// The read-name fields `{date}:{instrument}:{queue}:{run}` from a run name such as
+/// `20261123_SEQ1022_Q1_R3_...`, or `None` if it does not have that form. Some runs store a
+/// timestamp instead (`20261123_222413_10`); XOOS then writes `date:instrument:Q*:R*`.
+pub fn run_name_fields(name: &str) -> Option<String> {
+    let p: Vec<&str> = name.splitn(5, '_').collect();
+    if p.len() < 4 {
+        return None;
+    }
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let ok = p[0].len() == 8
+        && digits(p[0])
+        && !p[1].is_empty()
+        && p[2].strip_prefix('Q').is_some_and(digits)
+        && p[3].strip_prefix('R').is_some_and(digits);
+    ok.then(|| p[..4].join(":"))
+}
+
+/// What XOOS writes when the run name has no date/instrument/queue/run fields.
+pub const PLACEHOLDER_FIELDS: &str = "date:instrument:Q*:R*";
+
+/// Read name prefix `{date}:{instrument}:{queue}:{run}:{cycle}`. The first four fields come
+/// from the block's run name when it has that form, otherwise from `fallback`.
+pub fn name_prefix(h: &BlockHeader, fallback: &str) -> String {
+    let fields = run_name_fields(&h.run_name).unwrap_or_else(|| fallback.to_string());
+    format!("{fields}:{}", h.cycle_id)
+}
+
+/// Where one block sits in its file, found from the block's header alone.
+#[derive(Debug, Clone)]
+pub struct BlockLocation {
+    pub header: BlockHeader,
+    /// File offset of the data region.
+    pub data_offset: u64,
+    pub data_len: usize,
+    /// Number of reads in the block.
+    pub count: u32,
+    /// File offset of the next block.
+    pub next: u64,
+}
+
+/// Read the block header at `pos` and the block's read count, without reading its data.
+pub fn locate_block(file: &File, pos: u64) -> Result<BlockLocation> {
+    use std::os::unix::fs::FileExt;
+    let mut buf = [0u8; HEADER_LEN + 4];
+    file.read_exact_at(&mut buf, pos)
+        .with_context(|| format!("truncated RDB block header at byte {pos}"))?;
+    let header = BlockHeader::parse(&buf[..HEADER_LEN])?;
+    let data_len = usize::try_from(header.data_len)?;
+    let count = if data_len >= 4 {
+        u32_at(&buf, HEADER_LEN)
+    } else {
+        0
+    };
+    let next = (pos + HEADER_LEN as u64 + header.data_len).div_ceil(BLOCK_ALIGN) * BLOCK_ALIGN;
+    Ok(BlockLocation {
+        header,
+        data_offset: pos + HEADER_LEN as u64,
+        data_len,
+        count,
+        next,
+    })
+}
+
+/// Read a located block's data into `buf` (a reused buffer; old contents are discarded).
+pub fn read_block(file: &File, loc: &BlockLocation, mut buf: Vec<u8>) -> Result<Block> {
+    use std::os::unix::fs::FileExt;
+    buf.resize(loc.data_len, 0);
+    file.read_exact_at(&mut buf, loc.data_offset)
+        .context("truncated RDB block")?;
+    Block::new(loc.header.clone(), buf)
 }
 
 /// Iterates over the blocks of one RDB file.
+///
+/// Blocks are read with one large read each straight into the caller's buffer, which can be
+/// reused from block to block (no intermediate buffer, no zero-filling of a fresh allocation).
 pub struct RdbReader {
-    inner: BufReader<File>,
+    file: File,
+    pos: u64,
+    size: u64,
 }
 
 impl RdbReader {
     pub fn open(path: &Path) -> Result<Self> {
-        let f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
-        Ok(Self {
-            inner: BufReader::with_capacity(1 << 20, f),
-        })
+        let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        let size = file.metadata()?.len();
+        Ok(Self { file, pos: 0, size })
+    }
+
+    /// True once every block has been read.
+    pub fn at_end(&self) -> bool {
+        self.pos >= self.size
     }
 
     pub fn next_block(&mut self) -> Result<Option<Block>> {
-        let mut hdr = vec![0u8; HEADER_LEN];
-        match self.inner.read_exact(&mut hdr) {
+        self.next_block_into(Vec::new())
+    }
+
+    /// Read the next block into `buf` (its old contents are discarded).
+    pub fn next_block_into(&mut self, mut buf: Vec<u8>) -> Result<Option<Block>> {
+        if self.at_end() {
+            return Ok(None);
+        }
+        let mut hdr = [0u8; HEADER_LEN];
+        match self.file.read_exact(&mut hdr) {
             Ok(()) => {}
-            Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(None),
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
+                bail!("truncated RDB block header at byte {}", self.pos)
+            }
             Err(e) => return Err(e.into()),
         }
         let header = BlockHeader::parse(&hdr)?;
         let data_len = usize::try_from(header.data_len)?;
-        let mut data = vec![0u8; data_len];
-        self.inner
-            .read_exact(&mut data)
+        // Only the part beyond the buffer's current length is zero-filled.
+        buf.resize(data_len, 0);
+        self.file
+            .read_exact(&mut buf)
             .context("truncated RDB block")?;
         let total = (HEADER_LEN as u64 + header.data_len).div_ceil(BLOCK_ALIGN) * BLOCK_ALIGN;
-        let pad = total - HEADER_LEN as u64 - header.data_len;
-        std::io::copy(&mut (&mut self.inner).take(pad), &mut std::io::sink())?;
-        Block::new(header, data).map(Some)
+        self.pos += total;
+        self.file.seek(SeekFrom::Start(self.pos))?;
+        Block::new(header, buf).map(Some)
     }
 }
 
@@ -296,6 +385,17 @@ mod tests {
         assert_eq!(out, b"ACGTT");
         unpack(&[0b0001_1011], 4, &QUALS, &mut out);
         assert_eq!(out, b"+5?I");
+    }
+
+    #[test]
+    fn run_name_fields_need_the_usual_form() {
+        assert_eq!(
+            run_name_fields("20261123_SEQ1022_Q1_R3_ABLG_V3-DG_P5-conversion_82700956J").as_deref(),
+            Some("20261123:SEQ1022:Q1:R3")
+        );
+        assert_eq!(run_name_fields("20261123_222413_10"), None);
+        assert_eq!(run_name_fields("20261123_SEQ1022_Q1"), None);
+        assert_eq!(run_name_fields("2026112_SEQ1022_Q1_R3"), None);
     }
 
     #[test]

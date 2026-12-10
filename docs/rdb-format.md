@@ -35,7 +35,11 @@ header plus a data region; the next block starts at `0x1000 + data_len`, rounded
 
 ## Read names (as XOOS writes them)
 `@{date}:{instrument}:{queue}:{run}:{cycle_id}:{id}`. The first four fields are the first four
-`_`-separated parts of the run name. `id` is `mt_cell_index` as six 6-bit digits, most significant
+`_`-separated parts of the run name, when it has that form. One run
+(20261123_SEQ1022_Q1_R1_PhiX_Ladder_Lambda) stores a timestamp instead (`20261123_222413_10`);
+XOOS then writes `date:instrument:Q*:R*`, and rdb-convert takes the fields from the run folder
+name (recorded in `Reports/rdb_convert_info.tsv`). Reads XOOS assigns to a sample get
+`:{flags}|{sample index}` appended. `id` is `mt_cell_index` as six 6-bit digits, most significant
 first, using the alphabet `0-9A-Za-z+_`.
 
 The 8-byte alignment only shows when the read count is odd or a trace section's length is not a
@@ -59,6 +63,9 @@ device_1.
 
 ## Checked
 - 10,000 of 10,000 reference reads identical (name, sequence, quality), device_3 file 000001.
+- Block layout (8-byte sections, padded data region) holds for every block of run
+  20261123_SEQ1022_Q1_R3: 1,104 RDB files, 22,048 blocks (11,167 with an odd read count), 0
+  mismatches. Checked from headers and offset tables only.
 - The shortest read seen in the RDB is 40 bp, so the instrument seems to drop shorter reads before
   writing the RDB.
 - XOOS `raw_failed` is every read XOOS did not assign to a sample. It still holds 40-49 bp reads,

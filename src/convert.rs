@@ -1,23 +1,54 @@
-//! RDB -> FASTQ conversion with parallel compression and deterministic output.
+//! RDB -> FASTQ conversion: indexers, readers, a pool of workers, in-order writers.
 //!
-//! One reader thread reads blocks in input order and stays one block ahead. Each block is cut
-//! into chunks of reads; chunks are formatted and compressed in parallel (rayon), then written
-//! to their output file in order. Output is therefore the same on every run, whatever the
-//! thread count.
+//! ```text
+//!  32 indexers  -> sequencer -> R readers          -> W workers          -> orderer   -> writers
+//!  read block      queues the   take a pooled         format + BGZF-       releases     one per
+//!  headers only,   blocks in    buffer, then the      compress one chunk   chunks in    group of
+//!  whole files     run order    next block; read it,  (own compressor)     run order    output
+//!  in parallel                  cut into chunks                                         files
+//!                                      ^                                                  |
+//!                                      +--- buffer returns once its last chunk is written-+
+//! ```
+//!
+//! Indexers read only each block's 4 KiB header and read count. A header read can take ~16 ms
+//! on network or ZFS storage, and each gives the next block's position, so whole files are
+//! indexed in parallel and a sequencer puts their blocks back in run order. Readers take
+//! blocks from that queue, so they all work on the next blocks the writers need, and reading
+//! runs in parallel even within one file. Every chunk is numbered (input, block, chunk); the
+//! orderer releases chunks strictly in that order, so output is byte-identical whatever the
+//! thread counts.
+//!
+//! Memory is bounded by a fixed pool of block buffers; a buffer returns only once all of its
+//! chunks are written. A reader takes a buffer *before* taking the next block, so the earliest
+//! unfinished block always has a buffer and the pipeline cannot deadlock.
 
-use anyhow::{Context, Result, bail, ensure};
-use rayon::prelude::*;
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded, unbounded};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::sync_channel;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use crate::bgzf::{BgzfCompressor, EOF_BLOCK};
-use crate::rdb::{Block, BlockHeader, RdbReader, name_prefix};
+use crate::config::{PartialReads, ReverseReads};
+use crate::demux::{DemuxStats, Demuxer};
+use crate::rdb::{Block, BlockHeader, BlockLocation, locate_block, name_prefix, read_block};
 use crate::run::{Naming, RdbInput};
 
-/// Reads per parallel work item.
+/// Reads per work item. Changing it changes where BGZF blocks fall (not the content).
 const CHUNK_READS: usize = 8192;
+/// Block buffers in the pool per reader (a block is up to about 300 MB).
+const BUFFERS_PER_READER: usize = 2;
+/// Blocks queued ahead of the readers.
+const INDEX_AHEAD: usize = 64;
+/// Threads indexing block headers.
+const INDEXERS: usize = 32;
+/// How many files indexing may run ahead of the readers.
+const INDEX_FILES_AHEAD: usize = 256;
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -30,6 +61,18 @@ pub struct Options {
     pub layout: Layout,
     pub naming: Naming,
     pub lane: u32,
+    pub threads: Threads,
+    /// Read-name fields `{date}:{instrument}:{queue}:{run}` to use when a block's run name
+    /// does not have that form (see [`crate::rdb::run_name_fields`]).
+    pub name_fallback: String,
+}
+
+/// Thread counts for each stage.
+#[derive(Debug, Clone, Copy)]
+pub struct Threads {
+    pub readers: usize,
+    pub workers: usize,
+    pub writers: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,8 +87,12 @@ pub enum Layout {
 
 /// One output FASTQ.
 pub struct Target {
+    /// Path relative to the output folder.
     pub file_name: String,
     pub sample: String,
+    pub project: Option<String>,
+    /// Holds a sample's partial reads (`partial_reads = "separate"`).
+    pub partial: bool,
     pub lane: u32,
     pub device: Option<u32>,
     pub reads: u64,
@@ -69,6 +116,8 @@ pub struct Outcome {
     pub target_of: Vec<usize>,
     /// Header of the first block read.
     pub first_header: Option<BlockHeader>,
+    /// Demultiplexing counts (demux mode only).
+    pub demux: Option<DemuxStats>,
 }
 
 fn per_rdb_name(input: &RdbInput, gzip: bool) -> String {
@@ -108,6 +157,8 @@ fn make_targets(
                 targets.push(Target {
                     file_name,
                     sample: "Undetermined".into(),
+                    project: None,
+                    partial: false,
                     lane: opts.lane,
                     device,
                     reads: 0,
@@ -122,18 +173,280 @@ fn make_targets(
     Ok((targets, target_of))
 }
 
-/// One compressed (or plain) chunk of FASTQ and its counts.
-struct ChunkOut {
+/// Output files and lookup tables for demultiplexing. Files are numbered
+/// `bin * n_groups + group`: a bin is Undetermined, a sample, or a sample's partial reads; a
+/// group is all devices (merged) or one device.
+struct DemuxPlan<'a> {
+    dm: &'a Demuxer,
+    n_groups: usize,
+    /// Device group of each input.
+    group_of: Vec<usize>,
+    bin_main: Vec<usize>,
+    bin_partial: Vec<Option<usize>>,
+    n_bins: usize,
+    trim: bool,
+    min_trimmed: usize,
+}
+
+fn make_demux_targets<'a>(
+    dm: &'a Demuxer,
+    inputs: &[RdbInput],
+    out_dir: &Path,
+    opts: &Options,
+) -> Result<(Vec<Target>, DemuxPlan<'a>)> {
+    ensure!(
+        opts.layout != Layout::PerRdb,
+        "--per-rdb cannot be combined with a sample configuration"
+    );
+    let d = &dm.design;
+    let mut devices: Vec<u32> = inputs.iter().map(|i| i.device).collect();
+    devices.sort_unstable();
+    devices.dedup();
+    let by_device = opts.layout == Layout::ByDevice;
+    let group_devices: Vec<Option<u32>> = if by_device {
+        devices.iter().map(|&d| Some(d)).collect()
+    } else {
+        vec![None]
+    };
+    let group_of = inputs
+        .iter()
+        .map(|i| {
+            if by_device {
+                devices.iter().position(|&d| d == i.device).unwrap()
+            } else {
+                0
+            }
+        })
+        .collect();
+    let bins = dm.bins();
+    let mut bin_main = vec![0; d.samples.len()];
+    let mut bin_partial = vec![None; d.samples.len()];
+    let mut targets = Vec::new();
+    for (b, bin) in bins.iter().enumerate() {
+        for dev in &group_devices {
+            let (file_name, sample, project) = match bin.sample {
+                None => (
+                    opts.naming.fastq("Undetermined", 0, opts.lane, *dev),
+                    "Undetermined".to_string(),
+                    None,
+                ),
+                Some(si) => {
+                    let s = &d.samples[si];
+                    let proj = &d.projects[s.project].name;
+                    let base = opts.naming.fastq(&s.id, s.s_num, opts.lane, *dev);
+                    let rel = if bin.partial {
+                        format!("{proj}/partial/{base}")
+                    } else {
+                        format!("{proj}/{base}")
+                    };
+                    (rel, s.id.clone(), Some(proj.clone()))
+                }
+            };
+            let path = out_dir.join(&file_name);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let f = File::create(&path).with_context(|| format!("creating {}", path.display()))?;
+            targets.push(Target {
+                file_name,
+                sample,
+                project,
+                partial: bin.partial,
+                lane: opts.lane,
+                device: *dev,
+                reads: 0,
+                bases: 0,
+                out: BufWriter::with_capacity(1 << 20, f),
+            });
+        }
+        if let Some(si) = bin.sample {
+            if bin.partial {
+                bin_partial[si] = Some(b);
+            } else {
+                bin_main[si] = b;
+            }
+        }
+    }
+    let plan = DemuxPlan {
+        dm,
+        n_groups: group_devices.len(),
+        group_of,
+        bin_main,
+        bin_partial,
+        n_bins: bins.len(),
+        trim: d.trim,
+        min_trimmed: d.min_trimmed_length,
+    };
+    Ok((targets, plan))
+}
+
+/// Compressed (or plain) FASTQ for one output file, from one chunk.
+struct Piece {
+    target: usize,
     bytes: Vec<u8>,
     written: u64,
-    too_short: u64,
     bases: u64,
+}
+
+/// What a worker made of one chunk.
+#[derive(Default)]
+struct ChunkOut {
+    pieces: Vec<Piece>,
+    written: u64,
+    too_short: u64,
+    stats: Option<Box<DemuxStats>>,
+}
+
+fn push_record(
+    raw: &mut Vec<u8>,
+    prefix: &str,
+    id: &[u8],
+    comment: &[u8],
+    seq: &[u8],
+    qual: &[u8],
+) {
+    raw.push(b'@');
+    raw.extend_from_slice(prefix.as_bytes());
+    raw.push(b':');
+    raw.extend_from_slice(id);
+    if !comment.is_empty() {
+        raw.push(b' ');
+        raw.extend_from_slice(comment);
+    }
+    raw.push(b'\n');
+    raw.extend_from_slice(seq);
+    raw.extend_from_slice(b"\n+\n");
+    raw.extend_from_slice(qual);
+    raw.push(b'\n');
+}
+
+/// Per-worker scratch space for demultiplexing.
+struct DemuxScratch {
+    raws: Vec<Vec<u8>>,
+    counts: Vec<(u64, u64)>,
+    seq: Vec<u8>,
+    qual: Vec<u8>,
+    comment: Vec<u8>,
+    /// Reverse-complemented output of reversed reads.
+    rseq: Vec<u8>,
+    rqual: Vec<u8>,
+}
+
+/// Append the reverse complement of `s` to `out`.
+fn push_revcomp(out: &mut Vec<u8>, s: &[u8]) {
+    out.extend(s.iter().rev().map(|b| match b {
+        b'A' => b'T',
+        b'C' => b'G',
+        b'G' => b'C',
+        b'T' => b'A',
+        other => *other,
+    }));
+}
+
+/// Classify and format one chunk into per-bin FASTQ text; returns (written, too_short).
+fn demux_chunk(
+    plan: &DemuxPlan,
+    block: &Block,
+    prefix: &str,
+    range: Range<usize>,
+    min_length: usize,
+    sc: &mut DemuxScratch,
+    stats: &mut DemuxStats,
+) -> Result<(u64, u64)> {
+    let d = &plan.dm.design;
+    let (mut written, mut short) = (0u64, 0u64);
+    for r in sc.raws.iter_mut() {
+        r.clear();
+    }
+    sc.counts.iter_mut().for_each(|c| *c = (0, 0));
+    for i in range {
+        let r = block.read(i)?;
+        sc.seq.clear();
+        sc.qual.clear();
+        r.append_sequence(&mut sc.seq);
+        r.append_qualities(&mut sc.qual);
+        let call = plan.dm.classify(&sc.seq);
+        stats.count(d, &call, sc.seq.len());
+        let id = r.id();
+        let Some(si) = call.sample else {
+            if sc.seq.len() < min_length {
+                stats.undetermined_too_short += 1;
+                short += 1;
+                continue;
+            }
+            push_record(&mut sc.raws[0], prefix, &id, b"", &sc.seq, &sc.qual);
+            sc.counts[0].0 += 1;
+            sc.counts[0].1 += sc.seq.len() as u64;
+            stats.undetermined_written += 1;
+            written += 1;
+            continue;
+        };
+        let s = &d.samples[si];
+        let ss = &mut stats.samples[si];
+        let keep = if plan.trim {
+            call.insert.clone()
+        } else {
+            0..sc.seq.len()
+        };
+        if keep.len() < plan.min_trimmed {
+            ss.too_short += 1;
+            short += 1;
+            continue;
+        }
+        let bin = if call.full {
+            plan.bin_main[si]
+        } else {
+            match s.partial_reads {
+                PartialReads::Include => plan.bin_main[si],
+                PartialReads::Separate => plan.bin_partial[si].expect("partial bin"),
+                PartialReads::Exclude => {
+                    ss.partial_not_written += 1;
+                    continue;
+                }
+            }
+        };
+        // Reads from the other end are turned to the template's strand (unless as_read).
+        let flip = call.reverse && d.structures[s.structure].reverse_reads == ReverseReads::Revcomp;
+        // bcl-convert style comment: 1:N:0:{i7}+{i5} (observed), one index alone if only one.
+        sc.comment.clear();
+        sc.comment.extend_from_slice(b"1:N:0:");
+        let obs = |out: &mut Vec<u8>, k: usize| match call.idx[k].clone() {
+            Some(r) if flip => push_revcomp(out, &sc.seq[r]),
+            Some(r) => out.extend_from_slice(&sc.seq[r]),
+            None => out.push(b'N'),
+        };
+        match (s.index[1].is_some(), s.index[0].is_some()) {
+            (true, true) => {
+                obs(&mut sc.comment, 1);
+                sc.comment.push(b'+');
+                obs(&mut sc.comment, 0);
+            }
+            (true, false) => obs(&mut sc.comment, 1),
+            _ => obs(&mut sc.comment, 0),
+        }
+        let (seq, qual) = if flip {
+            sc.rseq.clear();
+            sc.rqual.clear();
+            push_revcomp(&mut sc.rseq, &sc.seq[keep.clone()]);
+            sc.rqual.extend(sc.qual[keep.clone()].iter().rev());
+            (&sc.rseq[..], &sc.rqual[..])
+        } else {
+            (&sc.seq[keep.clone()], &sc.qual[keep.clone()])
+        };
+        push_record(&mut sc.raws[bin], prefix, &id, &sc.comment, seq, qual);
+        sc.counts[bin].0 += 1;
+        sc.counts[bin].1 += keep.len() as u64;
+        ss.written += 1;
+        ss.written_bases += keep.len() as u64;
+        written += 1;
+    }
+    Ok((written, short))
 }
 
 fn format_chunk(
     block: &Block,
     prefix: &str,
-    range: std::ops::Range<usize>,
+    range: Range<usize>,
     min_length: usize,
     raw: &mut Vec<u8>,
 ) -> Result<(u64, u64, u64)> {
@@ -160,115 +473,660 @@ fn format_chunk(
     Ok((written, short, bases))
 }
 
-pub fn convert(inputs: &[RdbInput], out_dir: &Path, opts: &Options) -> Result<Outcome> {
-    let (mut targets, target_of) = make_targets(inputs, out_dir, opts)?;
+/// A block whose buffer goes back to the pool when the last chunk using it is written.
+struct PooledBlock {
+    block: Option<Block>,
+    prefix: String,
+    home: Sender<Vec<u8>>,
+}
+
+impl PooledBlock {
+    fn block(&self) -> &Block {
+        self.block.as_ref().expect("block present until drop")
+    }
+}
+
+impl Drop for PooledBlock {
+    fn drop(&mut self) {
+        if let Some(b) = self.block.take() {
+            let _ = self.home.send(b.into_data());
+        }
+    }
+}
+
+/// Position of a chunk in run order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Key {
+    input: u32,
+    block: u32,
+    chunk: u32,
+}
+
+/// Where a chunk sits, so the orderer knows which key comes after it.
+#[derive(Debug, Clone, Copy)]
+struct Place {
+    key: Key,
+    n_chunks: u32,
+    last_block: bool,
+}
+
+impl Place {
+    fn next(&self) -> Key {
+        let k = self.key;
+        if k.chunk + 1 < self.n_chunks {
+            Key {
+                chunk: k.chunk + 1,
+                ..k
+            }
+        } else if !self.last_block {
+            Key {
+                block: k.block + 1,
+                chunk: 0,
+                ..k
+            }
+        } else {
+            Key {
+                input: k.input + 1,
+                block: 0,
+                chunk: 0,
+            }
+        }
+    }
+}
+
+struct Job {
+    place: Place,
+    target: usize,
+    /// None for an RDB that yielded no blocks (keeps the ordering complete).
+    block: Option<Arc<PooledBlock>>,
+    range: Range<usize>,
+}
+
+struct Done {
+    place: Place,
+    block: Option<Arc<PooledBlock>>,
+    reads: u64,
+    out: ChunkOut,
+}
+
+struct WriteItem {
+    piece: Piece,
+    /// Held until written, so the block's buffer is not reused before then.
+    _keep: Option<Arc<PooledBlock>>,
+}
+
+/// Wait for a free buffer, giving up if the run is being aborted.
+fn take_buffer(pool: &Receiver<Vec<u8>>, abort: &AtomicBool) -> Option<Vec<u8>> {
+    loop {
+        if abort.load(Ordering::Relaxed) {
+            return None;
+        }
+        match pool.recv_timeout(Duration::from_millis(100)) {
+            Ok(b) => return Some(b),
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+}
+
+/// One block to read, in run order.
+struct BlockTask {
+    input: u32,
+    block: u32,
+    target: usize,
+    /// None for an RDB with no blocks to read (keeps the ordering complete).
+    file: Option<Arc<File>>,
+    loc: Option<BlockLocation>,
+    /// Reads to take from the block (fewer than it holds under --max-reads).
+    take: usize,
+    last_block: bool,
+}
+
+/// Index one input: read each block header in turn (each gives the next block's position)
+/// and return the blocks to read. An input with nothing to read gets one empty task, so the
+/// orderer still sees it.
+fn index_file(
+    idx: usize,
+    input: &RdbInput,
+    target: usize,
+    max_reads: Option<u64>,
+) -> Result<Vec<BlockTask>> {
+    let file =
+        File::open(&input.path).with_context(|| format!("opening {}", input.path.display()))?;
+    let size = file.metadata()?.len();
+    let file = Arc::new(file);
+    let mut left = max_reads.unwrap_or(u64::MAX);
+    let mut pos = 0u64;
+    let mut tasks = Vec::new();
+    while left > 0 && pos < size {
+        let loc = locate_block(&file, pos)
+            .with_context(|| format!("reading {}", input.path.display()))?;
+        ensure!(
+            loc.header.device == input.device,
+            "{}: block header says device {} but the folder says device_{}",
+            input.path.display(),
+            loc.header.device,
+            input.device
+        );
+        ensure!(
+            loc.data_offset + loc.data_len as u64 <= size,
+            "{}: truncated RDB block at byte {pos}",
+            input.path.display()
+        );
+        let take = u64::from(loc.count).min(left) as usize;
+        left -= take as u64;
+        pos = loc.next;
+        tasks.push(BlockTask {
+            input: idx as u32,
+            block: tasks.len() as u32,
+            target,
+            file: Some(file.clone()),
+            loc: Some(loc),
+            take,
+            last_block: left == 0 || pos >= size,
+        });
+    }
+    if tasks.is_empty() {
+        tasks.push(BlockTask {
+            input: idx as u32,
+            block: 0,
+            target,
+            file: None,
+            loc: None,
+            take: 0,
+            last_block: true,
+        });
+    }
+    Ok(tasks)
+}
+
+/// Indexer thread: index whole files, many at once (a header read can take ~16 ms on network
+/// or ZFS storage, so indexing one header after another would set the pace of the whole run).
+/// Stays at most `INDEX_FILES_AHEAD` files ahead of the sequencer.
+fn indexer_loop(
+    inputs: &[RdbInput],
+    target_of: &[usize],
+    next: &AtomicUsize,
+    released: &AtomicUsize,
+    abort: &AtomicBool,
+    indexed: &Sender<(usize, Vec<BlockTask>)>,
+    max_reads: Option<u64>,
+) -> Result<()> {
+    loop {
+        let idx = next.fetch_add(1, Ordering::Relaxed);
+        let Some(input) = inputs.get(idx) else {
+            return Ok(());
+        };
+        while idx >= released.load(Ordering::Relaxed) + INDEX_FILES_AHEAD {
+            if abort.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let tasks = index_file(idx, input, target_of[idx], max_reads)?;
+        if indexed.send((idx, tasks)).is_err() {
+            return Ok(());
+        }
+    }
+}
+
+/// Pass indexed blocks on to the readers in run order.
+fn sequencer_loop(
+    n_inputs: usize,
+    indexed: &Receiver<(usize, Vec<BlockTask>)>,
+    released: &AtomicUsize,
+    tasks: &Sender<BlockTask>,
+) {
+    let mut waiting: BTreeMap<usize, Vec<BlockTask>> = BTreeMap::new();
+    let mut want = 0usize;
+    for (idx, file_tasks) in indexed.iter() {
+        waiting.insert(idx, file_tasks);
+        while let Some(file_tasks) = waiting.remove(&want) {
+            for t in file_tasks {
+                if tasks.send(t).is_err() {
+                    return;
+                }
+            }
+            want += 1;
+            released.store(want, Ordering::Relaxed);
+        }
+        if want == n_inputs {
+            return;
+        }
+    }
+}
+
+fn reader_loop(
+    inputs: &[RdbInput],
+    tasks: &Receiver<BlockTask>,
+    pool: &Receiver<Vec<u8>>,
+    home: &Sender<Vec<u8>>,
+    abort: &AtomicBool,
+    jobs: &Sender<Job>,
+    name_fallback: &str,
+) -> Result<()> {
+    loop {
+        // Buffer first, then block: see the module notes on deadlock.
+        let Some(buf) = take_buffer(pool, abort) else {
+            return Ok(());
+        };
+        let Ok(t) = tasks.recv() else {
+            return Ok(());
+        };
+        let key = |chunk: u32| Key {
+            input: t.input,
+            block: t.block,
+            chunk,
+        };
+        let (Some(file), Some(loc)) = (&t.file, &t.loc) else {
+            home.send(buf).ok();
+            let job = Job {
+                place: Place {
+                    key: key(0),
+                    n_chunks: 1,
+                    last_block: true,
+                },
+                target: t.target,
+                block: None,
+                range: 0..0,
+            };
+            if jobs.send(job).is_err() {
+                return Ok(());
+            }
+            continue;
+        };
+        let path = &inputs[t.input as usize].path;
+        let block =
+            read_block(file, loc, buf).with_context(|| format!("reading {}", path.display()))?;
+        ensure!(
+            block.len() == loc.count as usize,
+            "{}: block read count changed between index and read",
+            path.display()
+        );
+        let n_chunks = t.take.div_ceil(CHUNK_READS).max(1);
+        let prefix = name_prefix(&block.header, name_fallback);
+        let pb = Arc::new(PooledBlock {
+            block: Some(block),
+            prefix,
+            home: home.clone(),
+        });
+        for c in 0..n_chunks {
+            let job = Job {
+                place: Place {
+                    key: key(c as u32),
+                    n_chunks: n_chunks as u32,
+                    last_block: t.last_block,
+                },
+                target: t.target,
+                block: Some(pb.clone()),
+                range: (c * CHUNK_READS).min(t.take)..((c + 1) * CHUNK_READS).min(t.take),
+            };
+            if jobs.send(job).is_err() {
+                return Ok(());
+            }
+        }
+    }
+}
+
+fn worker_loop(
+    jobs: &Receiver<Job>,
+    done: &Sender<Done>,
+    abort: &AtomicBool,
+    level: u32,
+    min_length: usize,
+    plan: Option<&DemuxPlan>,
+) -> Result<()> {
+    let mut comp = if level > 0 {
+        Some(BgzfCompressor::new(level)?)
+    } else {
+        None
+    };
+    let mut compress = |raw: &[u8]| -> Result<Vec<u8>> {
+        Ok(match comp.as_mut() {
+            Some(c) => {
+                let mut out = Vec::with_capacity(raw.len() / 3);
+                c.compress(raw, &mut out)?;
+                out
+            }
+            None => raw.to_vec(),
+        })
+    };
+    let mut raw = Vec::new();
+    let mut sc = plan.map(|p| DemuxScratch {
+        raws: vec![Vec::new(); p.n_bins],
+        counts: vec![(0, 0); p.n_bins],
+        seq: Vec::new(),
+        qual: Vec::new(),
+        comment: Vec::new(),
+        rseq: Vec::new(),
+        rqual: Vec::new(),
+    });
+    for job in jobs.iter() {
+        if abort.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let reads = job.range.len() as u64;
+        let out = match (&job.block, plan, sc.as_mut()) {
+            (Some(pb), None, _) => {
+                let (written, too_short, bases) = format_chunk(
+                    pb.block(),
+                    &pb.prefix,
+                    job.range.clone(),
+                    min_length,
+                    &mut raw,
+                )?;
+                ChunkOut {
+                    pieces: vec![Piece {
+                        target: job.target,
+                        bytes: compress(&raw)?,
+                        written,
+                        bases,
+                    }],
+                    written,
+                    too_short,
+                    stats: None,
+                }
+            }
+            (Some(pb), Some(p), Some(sc)) => {
+                let mut stats = Box::new(DemuxStats::new(&p.dm.design));
+                let (written, too_short) = demux_chunk(
+                    p,
+                    pb.block(),
+                    &pb.prefix,
+                    job.range.clone(),
+                    min_length,
+                    sc,
+                    &mut stats,
+                )?;
+                let group = p.group_of[job.place.key.input as usize];
+                let mut pieces = Vec::new();
+                for (bin, r) in sc.raws.iter().enumerate() {
+                    if r.is_empty() {
+                        continue;
+                    }
+                    pieces.push(Piece {
+                        target: bin * p.n_groups + group,
+                        bytes: compress(r)?,
+                        written: sc.counts[bin].0,
+                        bases: sc.counts[bin].1,
+                    });
+                }
+                ChunkOut {
+                    pieces,
+                    written,
+                    too_short,
+                    stats: Some(stats),
+                }
+            }
+            _ => ChunkOut::default(),
+        };
+        let d = Done {
+            place: job.place,
+            block: job.block,
+            reads,
+            out,
+        };
+        if done.send(d).is_err() {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+fn writer_loop(
+    mut mine: Vec<(usize, Target)>,
+    items: &Receiver<WriteItem>,
+    level: u32,
+) -> Result<Vec<(usize, Target)>> {
+    for item in items.iter() {
+        let p = &item.piece;
+        let t = mine
+            .iter_mut()
+            .find(|(i, _)| *i == p.target)
+            .map(|(_, t)| t)
+            .expect("target belongs to this writer");
+        t.out
+            .write_all(&p.bytes)
+            .with_context(|| format!("writing {}", t.file_name))?;
+        t.reads += p.written;
+        t.bases += p.bases;
+    }
+    for (_, t) in &mut mine {
+        if level > 0 {
+            t.out.write_all(&EOF_BLOCK)?;
+        }
+        t.out
+            .flush()
+            .with_context(|| format!("writing {}", t.file_name))?;
+    }
+    Ok(mine)
+}
+
+/// Convert (or, with a `Demuxer`, demultiplex) the inputs into `out_dir`.
+pub fn convert(
+    inputs: &[RdbInput],
+    out_dir: &Path,
+    opts: &Options,
+    demux: Option<&Demuxer>,
+) -> Result<Outcome> {
+    let (targets, target_of, plan) = match demux {
+        None => {
+            let (t, of) = make_targets(inputs, out_dir, opts)?;
+            (t, of, None)
+        }
+        Some(dm) => {
+            let (t, plan) = make_demux_targets(dm, inputs, out_dir, opts)?;
+            (t, vec![0; inputs.len()], Some(plan))
+        }
+    };
+    let plan = plan.as_ref();
+    let mut demux_total = demux.map(|dm| DemuxStats::new(&dm.design));
+    let n_targets = targets.len();
+    let th = opts.threads;
+    let n_readers = th.readers.max(1);
+    let n_workers = th.workers.max(1);
+    let n_writers = th.writers.clamp(1, n_targets.max(1));
+
+    let mut groups: Vec<Vec<(usize, Target)>> = (0..n_writers).map(|_| Vec::new()).collect();
+    for (i, t) in targets.into_iter().enumerate() {
+        groups[i % n_writers].push((i, t));
+    }
+
+    let abort = AtomicBool::new(false);
     let mut stats = vec![InputStats::default(); inputs.len()];
     let mut first_header = None;
-    let max_reads = opts.max_reads;
+    let fail = |e: anyhow::Error| {
+        abort.store(true, Ordering::Relaxed);
+        e
+    };
 
-    let (tx, rx) = sync_channel::<(usize, Block, usize)>(1);
-    std::thread::scope(|scope| -> Result<()> {
-        let reader = scope.spawn(move || -> Result<()> {
-            for (idx, input) in inputs.iter().enumerate() {
-                let mut reader = RdbReader::open(&input.path)?;
-                let mut left = max_reads.unwrap_or(u64::MAX);
-                while left > 0 {
-                    let Some(block) = reader
-                        .next_block()
-                        .with_context(|| format!("reading {}", input.path.display()))?
-                    else {
-                        break;
-                    };
-                    ensure!(
-                        block.header.device == input.device,
-                        "{}: block header says device {} but the folder says device_{}",
-                        input.path.display(),
-                        block.header.device,
-                        input.device
-                    );
-                    let take = (block.len() as u64).min(left) as usize;
-                    left -= take as u64;
-                    if tx.send((idx, block, take)).is_err() {
-                        return Ok(()); // consumer stopped on an error
+    let (task_tx, task_rx) = bounded::<BlockTask>(INDEX_AHEAD);
+    let (indexed_tx, indexed_rx) = unbounded::<(usize, Vec<BlockTask>)>();
+    let next_file = AtomicUsize::new(0);
+    let released = AtomicUsize::new(0);
+    let (pool_tx, pool_rx) = unbounded::<Vec<u8>>();
+    for _ in 0..n_readers * BUFFERS_PER_READER {
+        pool_tx.send(Vec::new())?;
+    }
+    let (job_tx, job_rx) = unbounded::<Job>();
+    let (done_tx, done_rx) = unbounded::<Done>();
+    let write_txs: Vec<Sender<WriteItem>>;
+    let mut write_rxs = Vec::new();
+    {
+        let mut txs = Vec::new();
+        for _ in 0..n_writers {
+            let (tx, rx) = bounded::<WriteItem>(256);
+            txs.push(tx);
+            write_rxs.push(rx);
+        }
+        write_txs = txs;
+    }
+
+    let (order_result, results, written_groups) = std::thread::scope(|scope| {
+        let indexers: Vec<_> = (0..INDEXERS.min(inputs.len().max(1)))
+            .map(|_| {
+                let indexed_tx = indexed_tx.clone();
+                let (abort, target_of, next_file, released) =
+                    (&abort, &target_of, &next_file, &released);
+                scope.spawn(move || {
+                    indexer_loop(
+                        inputs,
+                        target_of,
+                        next_file,
+                        released,
+                        abort,
+                        &indexed_tx,
+                        opts.max_reads,
+                    )
+                    .inspect_err(|_e| {
+                        abort.store(true, Ordering::Relaxed);
+                    })
+                })
+            })
+            .collect();
+        drop(indexed_tx);
+        {
+            let released = &released;
+            scope.spawn(move || sequencer_loop(inputs.len(), &indexed_rx, released, &task_tx));
+        }
+        let readers: Vec<_> = (0..n_readers)
+            .map(|_| {
+                let (job_tx, task_rx, pool_rx, pool_tx) = (
+                    job_tx.clone(),
+                    task_rx.clone(),
+                    pool_rx.clone(),
+                    pool_tx.clone(),
+                );
+                let abort = &abort;
+                scope.spawn(move || {
+                    reader_loop(
+                        inputs,
+                        &task_rx,
+                        &pool_rx,
+                        &pool_tx,
+                        abort,
+                        &job_tx,
+                        &opts.name_fallback,
+                    )
+                    .inspect_err(|_e| {
+                        abort.store(true, Ordering::Relaxed);
+                    })
+                })
+            })
+            .collect();
+        drop(task_rx);
+        drop(pool_rx);
+        drop(pool_tx);
+        drop(job_tx);
+        let workers: Vec<_> = (0..n_workers)
+            .map(|_| {
+                let (job_rx, done_tx, abort) = (job_rx.clone(), done_tx.clone(), &abort);
+                scope.spawn(move || {
+                    worker_loop(&job_rx, &done_tx, abort, opts.level, opts.min_length, plan)
+                        .inspect_err(|_e| {
+                            abort.store(true, Ordering::Relaxed);
+                        })
+                })
+            })
+            .collect();
+        drop(job_rx);
+        drop(done_tx);
+        let writers: Vec<_> = groups
+            .into_iter()
+            .zip(write_rxs)
+            .map(|(mine, rx)| {
+                let abort = &abort;
+                scope.spawn(move || {
+                    writer_loop(mine, &rx, opts.level).inspect_err(|_e| {
+                        abort.store(true, Ordering::Relaxed);
+                    })
+                })
+            })
+            .collect();
+
+        // Orderer: release chunks strictly in run order.
+        let order_result = (|| -> Result<()> {
+            let n_inputs = inputs.len() as u32;
+            let mut expect = Key {
+                input: 0,
+                block: 0,
+                chunk: 0,
+            };
+            let mut pending: BTreeMap<Key, Done> = BTreeMap::new();
+            for d in done_rx.iter() {
+                pending.insert(d.place.key, d);
+                while let Some(d) = pending.remove(&expect) {
+                    let s = &mut stats[d.place.key.input as usize];
+                    if let Some(pb) = &d.block {
+                        if d.place.key.chunk == 0 {
+                            s.blocks += 1;
+                        }
+                        if first_header.is_none() {
+                            first_header = Some(pb.block().header.clone());
+                        }
+                    }
+                    s.reads += d.reads;
+                    s.written += d.out.written;
+                    s.too_short += d.out.too_short;
+                    if let (Some(total), Some(st)) = (demux_total.as_mut(), &d.out.stats) {
+                        total.merge(st);
+                    }
+                    expect = d.place.next();
+                    for piece in d.out.pieces {
+                        let w = piece.target % n_writers;
+                        let item = WriteItem {
+                            piece,
+                            _keep: d.block.clone(),
+                        };
+                        write_txs[w]
+                            .send(item)
+                            .map_err(|_| anyhow!("an output writer stopped"))?;
                     }
                 }
             }
-            Ok(())
-        });
-
-        let result = (|| -> Result<()> {
-            for (idx, block, take) in rx.iter() {
-                if first_header.is_none() {
-                    first_header = Some(block.header.clone());
-                }
-                let prefix = name_prefix(&block.header);
-                let ranges: Vec<_> = (0..take)
-                    .step_by(CHUNK_READS)
-                    .map(|s| s..(s + CHUNK_READS).min(take))
-                    .collect();
-                let level = opts.level;
-                let min_length = opts.min_length;
-                let chunks: Vec<ChunkOut> = ranges
-                    .into_par_iter()
-                    .map_init(
-                        || {
-                            (
-                                (level > 0).then(|| BgzfCompressor::new(level)),
-                                Vec::<u8>::new(),
-                            )
-                        },
-                        |(comp, raw), range| -> Result<ChunkOut> {
-                            let (written, too_short, bases) =
-                                format_chunk(&block, &prefix, range, min_length, raw)?;
-                            let bytes = match comp {
-                                Some(c) => {
-                                    let c = c.as_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
-                                    let mut out = Vec::with_capacity(raw.len() / 3);
-                                    c.compress(raw, &mut out)?;
-                                    out
-                                }
-                                None => raw.clone(),
-                            };
-                            Ok(ChunkOut {
-                                bytes,
-                                written,
-                                too_short,
-                                bases,
-                            })
-                        },
-                    )
-                    .collect::<Result<_>>()?;
-                let t = &mut targets[target_of[idx]];
-                let s = &mut stats[idx];
-                s.blocks += 1;
-                s.reads += take as u64;
-                for c in chunks {
-                    t.out.write_all(&c.bytes)?;
-                    t.reads += c.written;
-                    t.bases += c.bases;
-                    s.written += c.written;
-                    s.too_short += c.too_short;
-                }
+            if expect.input != n_inputs {
+                bail!("conversion stopped before the end of the input");
             }
             Ok(())
-        })();
-        drop(rx);
-        let read_result = reader.join().expect("reader thread panicked");
-        result?;
-        read_result
-    })?;
+        })()
+        .map_err(fail);
+        drop(write_txs);
 
-    for t in &mut targets {
-        if opts.level > 0 {
-            t.out.write_all(&EOF_BLOCK)?;
+        let mut results: Vec<Result<()>> = Vec::new();
+        for h in indexers {
+            results.push(h.join().expect("indexer thread panicked"));
         }
-        t.out.flush()?;
+        for h in readers {
+            results.push(h.join().expect("reader thread panicked"));
+        }
+        for h in workers {
+            results.push(h.join().expect("worker thread panicked"));
+        }
+        let mut written_groups = Vec::new();
+        for h in writers {
+            match h.join().expect("writer thread panicked") {
+                Ok(g) => written_groups.push(g),
+                Err(e) => results.push(Err(e)),
+            }
+        }
+        (order_result, results, written_groups)
+    });
+
+    // Report the first real error (a thread failure explains an early stop of the orderer).
+    for r in results {
+        r?;
     }
+    order_result?;
+
+    let mut targets: Vec<(usize, Target)> = written_groups.into_iter().flatten().collect();
+    targets.sort_by_key(|(i, _)| *i);
+    ensure!(targets.len() == n_targets, "lost an output file");
     Ok(Outcome {
-        targets,
+        targets: targets.into_iter().map(|(_, t)| t).collect(),
         inputs: stats,
         target_of,
         first_header,
+        demux: demux_total,
     })
 }
 
@@ -389,6 +1247,19 @@ pub fn write_reports(
             "rdb_software_version",
             h.map_or(String::new(), |h| h.software_version.clone()),
         ),
+        (
+            "read_name_fields",
+            match h {
+                Some(h) => match crate::rdb::run_name_fields(&h.run_name) {
+                    Some(f) => format!("{f} (from the RDB run name)"),
+                    None => format!(
+                        "{} (RDB run name '{}' has no date_instrument_Q_R fields)",
+                        opts.name_fallback, h.run_name
+                    ),
+                },
+                None => String::new(),
+            },
+        ),
         ("lane", opts.lane.to_string()),
         ("lane_source", info.lane_source.clone()),
         (
@@ -423,5 +1294,234 @@ pub fn write_reports(
         writeln!(f, "{k}\t{v}")?;
     }
     f.flush()?;
+    Ok(())
+}
+
+/// Demultiplexing reports: bcl-convert-style `Demultiplex_Stats.csv` (replacing the plain
+/// one), `demux_samples.tsv`, `undetermined.tsv`, `structures.tsv`, and a copy of the config.
+pub fn write_demux_reports(
+    out_dir: &Path,
+    outcome: &Outcome,
+    dm: &Demuxer,
+    lane: u32,
+) -> Result<()> {
+    use crate::demux::{LEAD_BINS, REASONS, Reason};
+    let rep = out_dir.join("Reports");
+    let d = &dm.design;
+    let Some(st) = &outcome.demux else {
+        return Ok(());
+    };
+    let total: u64 = st.reasons.iter().sum();
+    let undetermined = total - st.reasons[0];
+    let pct = |a: u64, b: u64| if b > 0 { a as f64 / b as f64 } else { 0.0 };
+    let sheet_index = |s: &crate::config::Sample| -> String {
+        match (&s.sheet_index[1], &s.sheet_index[0]) {
+            (Some(i7), Some(i5)) => format!("{i7}-{i5}"),
+            (Some(i7), None) => i7.clone(),
+            (None, Some(i5)) => i5.clone(),
+            (None, None) => String::new(),
+        }
+    };
+
+    let mut f = BufWriter::new(File::create(rep.join("Demultiplex_Stats.csv"))?);
+    writeln!(
+        f,
+        "Lane,SampleID,Index,# Reads,# Perfect Index Reads,# One Mismatch Index Reads,\
+         # Two Mismatch Index Reads,% Reads,% Perfect Index Reads,% One Mismatch Index Reads,\
+         % Two Mismatch Index Reads"
+    )?;
+    for (s, x) in d.samples.iter().zip(&st.samples) {
+        writeln!(
+            f,
+            "{lane},{},{},{},{},{},{},{:.4},{:.4},{:.4},{:.4}",
+            s.id,
+            sheet_index(s),
+            x.reads,
+            x.perfect,
+            x.one_mismatch,
+            x.two_plus,
+            pct(x.reads, total),
+            pct(x.perfect, x.reads),
+            pct(x.one_mismatch, x.reads),
+            pct(x.two_plus, x.reads)
+        )?;
+    }
+    writeln!(
+        f,
+        "{lane},Undetermined,,{undetermined},0,0,0,{:.4},0.0000,0.0000,0.0000",
+        pct(undetermined, total)
+    )?;
+    f.flush()?;
+
+    let mut f = BufWriter::new(File::create(rep.join("demux_samples.tsv"))?);
+    writeln!(
+        f,
+        "project\tsample_id\tsample_name\ts_num\tstructure\ti5_sheet\ti5_in_read\ti7_sheet\t\
+         i7_in_read\treads\tpct_of_run\tfull\tpartial\tpct_full\twritten\twritten_bases\t\
+         too_short\tpartial_not_written\tperfect_index\tone_mismatch\ttwo_plus_mismatch\t\
+         by_all_indexes\tby_i5_only\tby_i7_only\tadapter_3p_expected\tadapter_3p_other\t\
+         mean_insert_length\treverse_strand"
+    )?;
+    for (s, x) in d.samples.iter().zip(&st.samples) {
+        let opt = |o: &Option<String>| o.clone().unwrap_or_default();
+        let opt_b = |o: &Option<Vec<u8>>| {
+            o.as_ref()
+                .map(|v| String::from_utf8_lossy(v).into_owned())
+                .unwrap_or_default()
+        };
+        writeln!(
+            f,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.1}\t{}",
+            d.projects[s.project].name,
+            s.id,
+            s.name,
+            s.s_num,
+            d.structures[s.structure].name,
+            opt(&s.sheet_index[0]),
+            opt_b(&s.index[0]),
+            opt(&s.sheet_index[1]),
+            opt_b(&s.index[1]),
+            x.reads,
+            pct(x.reads, total),
+            x.full,
+            x.partial,
+            pct(x.full, x.reads),
+            x.written,
+            x.written_bases,
+            x.too_short,
+            x.partial_not_written,
+            x.perfect,
+            x.one_mismatch,
+            x.two_plus,
+            x.by_all,
+            x.by_i5_only,
+            x.by_i7_only,
+            x.adapter_expected,
+            x.adapter_other,
+            pct(x.insert_bases, x.reads),
+            x.reverse
+        )?;
+    }
+    f.flush()?;
+
+    let mut f = BufWriter::new(File::create(rep.join("undetermined.tsv"))?);
+    writeln!(f, "reason\treads\tpct_of_run\tdescription")?;
+    for (i, r) in REASONS.iter().enumerate() {
+        if *r == Reason::Assigned {
+            continue;
+        }
+        writeln!(
+            f,
+            "{}\t{}\t{:.4}\t{}",
+            r.name(),
+            st.reasons[i],
+            pct(st.reasons[i], total),
+            r.describe()
+        )?;
+    }
+    writeln!(
+        f,
+        "written\t{}\t{:.4}\tundetermined reads written (untrimmed)",
+        st.undetermined_written,
+        pct(st.undetermined_written, total)
+    )?;
+    writeln!(
+        f,
+        "too_short\t{}\t{:.4}\tundetermined reads shorter than --min-length, not written",
+        st.undetermined_too_short,
+        pct(st.undetermined_too_short, total)
+    )?;
+    f.flush()?;
+
+    let mut f = BufWriter::new(File::create(rep.join("structures.tsv"))?);
+    let lead_cols: Vec<String> = (0..=LEAD_BINS)
+        .map(|i| {
+            if i == LEAD_BINS {
+                format!("lead_{i}plus")
+            } else {
+                format!("lead_{i}")
+            }
+        })
+        .collect();
+    writeln!(
+        f,
+        "structure\ttemplate\treverse_template\treads\tpct_of_run\tassigned\tfull\tpartial\t\
+         pct_full\treverse_strand\t{}",
+        lead_cols.join("\t")
+    )?;
+    for (s, x) in d.structures.iter().zip(&st.structures) {
+        writeln!(
+            f,
+            "{}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{:.4}\t{}\t{}",
+            s.name,
+            s.template.text,
+            s.reverse.as_ref().map_or("", |t| t.text.as_str()),
+            x.reads,
+            pct(x.reads, total),
+            x.assigned,
+            x.full,
+            x.partial,
+            pct(x.full, x.reads),
+            x.reverse,
+            x.lead
+                .iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join("\t")
+        )?;
+    }
+    f.flush()?;
+
+    // 1 bp read-length histograms of every classified read (before length filters); zero rows omitted.
+    let mut f = BufWriter::new(File::create(rep.join("read_lengths.tsv"))?);
+    writeln!(f, "project\tsample_id\tlength_kind\tread_class\tlength\treads")?;
+    let mut rows = |project: &str, id: &str, kind: &str, class: &str, v: &[u64]| -> Result<()> {
+        for (len, n) in v.iter().enumerate() {
+            if *n > 0 {
+                writeln!(f, "{project}\t{id}\t{kind}\t{class}\t{len}\t{n}")?;
+            }
+        }
+        Ok(())
+    };
+    for (s, h) in d.samples.iter().zip(&st.lengths) {
+        let project = &d.projects[s.project].name;
+        for (kind, hs) in [("raw", &h.raw), ("trimmed", &h.trimmed)] {
+            for (class, k) in [("full", 1), ("partial", 0)] {
+                rows(project, &s.id, kind, class, &hs[k])?;
+            }
+        }
+    }
+    rows("", "Undetermined", "raw", "all", &st.lengths[d.samples.len()].raw[0])?;
+    drop(rows);
+    f.flush()?;
+
+    let mut f = BufWriter::new(File::create(rep.join("index_orientation.tsv"))?);
+    writeln!(
+        f,
+        "project\tslot\tsetting\tused\treads_checked\treads_as_written\treads_revcomp"
+    )?;
+    for p in &d.projects {
+        for (k, slot) in [(0, "i5"), (1, "i7")] {
+            if !d.samples.iter().any(|s| d.projects[s.project].name == p.name && s.index[k].is_some()) {
+                continue;
+            }
+            let v = dm.votes.iter().find(|v| {
+                d.projects[v.project].name == p.name && crate::config::slot_ix(v.slot) == k
+            });
+            let (n, a, r) = v.map_or((String::new(), String::new(), String::new()), |v| {
+                (v.reads.to_string(), v.as_written.to_string(), v.revcomp.to_string())
+            });
+            writeln!(
+                f,
+                "{}\t{slot}\t{}\t{}\t{n}\t{a}\t{r}",
+                p.name,
+                if p.auto[k] { "auto" } else { p.orientation[k].name() },
+                p.orientation[k].name()
+            )?;
+        }
+    }
+    f.flush()?;
+
+    std::fs::write(rep.join("rdb-convert.toml"), &d.text)?;
     Ok(())
 }
