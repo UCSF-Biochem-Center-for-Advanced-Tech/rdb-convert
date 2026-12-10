@@ -33,6 +33,8 @@ pub struct OrientationVote {
     pub reads: u64,
     pub as_written: u64,
     pub revcomp: u64,
+    /// Too few matching reads to tell: as_written was used.
+    pub fallback: bool,
 }
 
 impl OrientationVote {
@@ -360,7 +362,14 @@ impl Demuxer {
         let d = &probe.design;
         let mut choices = Vec::new();
         let mut bad = Vec::new();
-        for v in &votes {
+        for v in votes.iter_mut() {
+            if v.decide().is_none() && v.as_written.max(v.revcomp) < 100 {
+                // The project is (nearly) absent from the sample: nothing to lose by guessing,
+                // but say so.
+                v.fallback = true;
+                choices.push((v.project, v.slot, Orientation::AsWritten));
+                continue;
+            }
             let what = format!(
                 "{} {}: {} reads read the slot; a sample index matched as written in {}, \
                  reverse-complemented in {}",
@@ -589,6 +598,7 @@ impl Demuxer {
                 reads: 0,
                 as_written: 0,
                 revcomp: 0,
+                fallback: false,
             })
             .collect();
         let mut window = Vec::new();
@@ -1008,7 +1018,14 @@ mod tests {
         assert_eq!(o("ABLG01"), Orientation::Revcomp);
         assert_eq!(o("V3-Liu-Lab"), Orientation::AsWritten);
         assert_eq!(dm.design.samples[0].index[0].as_deref(), Some(b"TGTTATCGTT".as_slice()));
-        // Too few reads: refuse rather than guess.
-        assert!(Demuxer::with_auto_orientation(d, &reads[..20]).is_err());
+        // Too few reads: as_written, flagged.
+        let few = Demuxer::with_auto_orientation(d.clone(), &reads[..20]).unwrap();
+        assert!(few.votes.iter().all(|v| v.fallback));
+        // Plenty of reads both ways: refuse rather than guess.
+        let mut mixed = reads.clone();
+        for _ in 0..150 {
+            mixed.push(format!("CAACAA{P5}AACGATAACA{R1}{INSERT}").into_bytes());
+        }
+        assert!(Demuxer::with_auto_orientation(d, &mixed).is_err());
     }
 }

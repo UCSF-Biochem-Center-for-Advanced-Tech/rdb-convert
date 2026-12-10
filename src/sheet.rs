@@ -49,8 +49,16 @@ fn q(s: &str) -> String {
     toml::Value::String(s.to_string()).to_string()
 }
 
-/// Convert sheet text to a draft TOML. `source` is named in the header comment.
-pub fn sheet_to_toml(text: &str, source: &str) -> Result<String> {
+struct Parsed {
+    /// Project (safe name) -> samples; with the name as written in the sheet.
+    projects: IndexMap<String, Vec<Row>>,
+    sheet_names: IndexMap<String, String>,
+    notes: Vec<String>,
+    adapter: String,
+    nextera: bool,
+}
+
+fn parse_sheet(text: &str, source: &str) -> Result<Parsed> {
     let mut section = String::new();
     let mut settings: IndexMap<String, String> = IndexMap::new();
     let mut header: Option<Vec<String>> = None;
@@ -88,7 +96,7 @@ pub fn sheet_to_toml(text: &str, source: &str) -> Result<String> {
     }
     ensure!(
         !rows.is_empty(),
-        "no samples: expected a [BCLConvert_Data] or [Data] section with a header row"
+        "{source}: no samples: expected a [BCLConvert_Data] or [Data] section with a header row"
     );
     let get = |r: &IndexMap<String, String>, k: &str| {
         r.get(k).filter(|v| !v.is_empty()).cloned()
@@ -97,9 +105,10 @@ pub fn sheet_to_toml(text: &str, source: &str) -> Result<String> {
     // Projects and samples, rows for several lanes merged.
     let mut projects: IndexMap<String, Vec<Row>> = IndexMap::new();
     let mut notes: Vec<String> = Vec::new();
+    let mut sheet_names: IndexMap<String, String> = IndexMap::new();
     for r in &rows {
         let Some(orig) = get(r, "Sample_ID") else {
-            bail!("a {data_section} row has no Sample_ID")
+            bail!("{source}: a {data_section} row has no Sample_ID")
         };
         let project = get(r, "Sample_Project").unwrap_or_else(|| "Project".into());
         let row = Row {
@@ -108,14 +117,15 @@ pub fn sheet_to_toml(text: &str, source: &str) -> Result<String> {
             i7: get(r, "index").map(|s| s.to_ascii_uppercase()),
             i5: get(r, "index2").map(|s| s.to_ascii_uppercase()),
         };
+        sheet_names.insert(safe_id(&project), project.clone());
         let list = projects.entry(safe_id(&project)).or_default();
         match list.iter().find(|x| x.id == row.id) {
             Some(x) if x.i7 == row.i7 && x.i5 == row.i5 => continue, // another lane
-            Some(_) => bail!("Sample_ID {orig} appears with different indexes"),
+            Some(_) => bail!("{source}: Sample_ID {orig} appears with different indexes"),
             None => {}
         }
         if row.id != orig && row.name == orig {
-            notes.push(format!("Sample_ID '{orig}' -> id '{}'", row.id));
+            notes.push(format!("{source}: Sample_ID '{orig}' -> id '{}'", row.id));
         }
         list.push(row);
     }
@@ -128,33 +138,132 @@ pub fn sheet_to_toml(text: &str, source: &str) -> Result<String> {
         .to_ascii_uppercase();
     let nextera = adapter.starts_with("CTGTCTCTTATACACATCT");
 
+    Ok(Parsed {
+        projects,
+        sheet_names,
+        notes,
+        adapter,
+        nextera,
+    })
+}
+
+/// Choices given on the command line instead of guessed.
+#[derive(Debug, Clone, Default)]
+pub struct Options {
+    /// Built-in structure for every project not in `per_project`.
+    pub structure: Option<String>,
+    /// (project as in the sheet, built-in structure).
+    pub per_project: Vec<(String, String)>,
+    pub input: Option<String>,
+    pub output: Option<String>,
+}
+
+/// Convert sheet text to a draft TOML. `source` is named in the header comment.
+pub fn sheet_to_toml(text: &str, source: &str) -> Result<String> {
+    sheet_to_toml_with(text, source, &Options::default())
+}
+
+/// One sample sheet, with the built-in structure for all its projects (else `Options`, else
+/// a guess).
+#[derive(Debug, Clone)]
+pub struct SheetInput<'a> {
+    pub text: &'a str,
+    pub source: &'a str,
+    pub structure: Option<String>,
+}
+
+/// As [`sheet_to_toml`], with structures, input and output given.
+pub fn sheet_to_toml_with(text: &str, source: &str, opts: &Options) -> Result<String> {
+    sheets_to_toml(
+        &[SheetInput {
+            text,
+            source,
+            structure: None,
+        }],
+        opts,
+    )
+}
+
+/// Several sheets (e.g. one per library type) into one run TOML. Project names must not
+/// repeat across sheets. The result is checked to load as a run config.
+pub fn sheets_to_toml(sheets: &[SheetInput], opts: &Options) -> Result<String> {
+    let builtins = crate::template::builtin_structures();
+    for name in opts
+        .structure
+        .iter()
+        .chain(opts.per_project.iter().map(|x| &x.1))
+        .chain(sheets.iter().filter_map(|s| s.structure.as_ref()))
+    {
+        ensure!(
+            builtins.contains_key(name),
+            "--structure {name}: not a built-in structure ({})",
+            builtins.keys().cloned().collect::<Vec<_>>().join(", ")
+        );
+    }
+    ensure!(!sheets.is_empty(), "no sample sheets");
+    // Every project, with the sheet it came from.
+    let mut parsed = Vec::new();
+    for sh in sheets {
+        parsed.push(parse_sheet(sh.text, sh.source)?);
+    }
+    let mut owner: IndexMap<String, usize> = IndexMap::new();
+    for (i, ps) in parsed.iter().enumerate() {
+        for p in ps.projects.keys() {
+            if let Some(&j) = owner.get(p) {
+                bail!(
+                    "project {p} is in both {} and {}: give them different Sample_Project names \
+                     (each project has one structure)",
+                    sheets[j].source,
+                    sheets[i].source
+                );
+            }
+            owner.insert(p.clone(), i);
+        }
+    }
+    let all_names = || {
+        parsed
+            .iter()
+            .flat_map(|ps| ps.sheet_names.values().cloned())
+            .collect::<Vec<_>>()
+    };
+    for (p, _) in &opts.per_project {
+        ensure!(
+            all_names().contains(p) || owner.contains_key(p),
+            "--structure {p}=...: no project {p} in the sheets ({})",
+            all_names().join(", ")
+        );
+    }
     let mut out = String::new();
     out.push_str(&format!(
-        "# Draft run TOML from {source} (sheet2toml). Review before running:\n\
-         #   rdb-convert --config THIS.toml --check RUN_FOLDER\n\
-         # Check each project's structure: it was guessed from the indexes present{}.\n\
-         # Index orientations are \"auto\" (decided from the reads); set as_written / revcomp\n\
-         # once known.\n",
-        if adapter.is_empty() {
-            String::new()
-        } else {
-            format!(" and AdapterRead1 {adapter}")
-        }
+        "# Run TOML from {} (sheet2toml). Check with:\n\
+         #   rdb-convert --config THIS.toml --check\n\
+         {{GUESS}}\n\
+         # Index orientations are \"auto\" (decided from the reads at run time).\n",
+        sheets.iter().map(|s| s.source).collect::<Vec<_>>().join(", ")
     ));
-    for n in &notes {
+    for n in parsed.iter().flat_map(|ps| &ps.notes) {
         out.push_str(&format!("# {n}\n"));
     }
-    out.push_str(
-        "\n[run]\n\
-         # input = \"/path/to/run_folder\"\n\
-         # output = \"/path/to/output\"\n\
-         min_trimmed_length = 50\n\
-         partial_reads = \"include\"\n",
-    );
+    let path_line = |key: &str, v: &Option<String>, hint: &str| match v {
+        Some(p) => format!("{key} = {}", q(p)),
+        None => format!("# {key} = \"{hint}\""),
+    };
+    out.push_str(&format!(
+        "\n[run]\n{}\n{}\nmin_trimmed_length = 50\npartial_reads = \"include\"\n",
+        path_line("input", &opts.input, "/path/to/run_folder"),
+        path_line("output", &opts.output, "/path/to/output"),
+    ));
 
     let mut need_custom = false;
     let mut body = String::new();
-    for (pname, samples) in &projects {
+    let mut guess_adapters: Vec<String> = Vec::new();
+    for (pname, samples, si) in parsed
+        .iter()
+        .enumerate()
+        .flat_map(|(i, ps)| ps.projects.iter().map(move |(n, v)| (n, v, i)))
+    {
+        let ps = &parsed[si];
+        let (sheet_names, nextera) = (&ps.sheet_names, ps.nextera);
         let has7 = samples.iter().any(|s| s.i7.is_some());
         let has5 = samples.iter().any(|s| s.i5.is_some());
         let mixed = samples
@@ -168,7 +277,14 @@ pub fn sheet_to_toml(text: &str, source: &str) -> Result<String> {
         };
         let l7 = lens(&|s: &Row| s.i7.as_ref().map(|x| x.len()));
         let l5 = lens(&|s: &Row| s.i5.as_ref().map(|x| x.len()));
-        let structure = match (has7, has5) {
+        let given = opts
+            .per_project
+            .iter()
+            .find(|(p, _)| p == pname || sheet_names.get(pname) == Some(p))
+            .map(|x| x.1.as_str())
+            .or(sheets[si].structure.as_deref())
+            .or(opts.structure.as_deref());
+        let guessed = match (has7, has5) {
             (true, true) if nextera => "Nextera_dual",
             (true, true) => "TruSeq_dual",
             (true, false) => "TruSeq_single",
@@ -178,7 +294,23 @@ pub fn sheet_to_toml(text: &str, source: &str) -> Result<String> {
             }
             (false, false) => bail!("project {pname}: no indexes"),
         };
-        body.push_str(&format!("\n[projects.{}]\nstructure = {}   # guessed: check\n", q(pname), q(structure)));
+        if given.is_some() && guessed == "Custom_i5" {
+            need_custom = false;
+        }
+        let (structure, note) = match given {
+            Some(g) => (g, ""),
+            None => {
+                if !ps.adapter.is_empty() {
+                    guess_adapters.push(ps.adapter.clone());
+                }
+                (guessed, "   # guessed: check")
+            }
+        };
+        body.push_str(&format!(
+            "\n[projects.{}]\nstructure = {}{note}\n",
+            q(pname),
+            q(structure)
+        ));
         if mixed {
             body.push_str("# WARNING: some samples lack an index the others have: split the project\n");
         }
@@ -223,6 +355,23 @@ pub fn sheet_to_toml(text: &str, source: &str) -> Result<String> {
         );
     }
     out.push_str(&body);
+    let guess_note = if body.contains("# guessed: check") {
+        format!(
+            "# Structures marked \"guessed\" come from the indexes present{}: check them,\n\
+             # or give sheet2toml --structure.\n",
+            if guess_adapters.is_empty() {
+                String::new()
+            } else {
+                guess_adapters.dedup();
+                format!(" and AdapterRead1 ({})", guess_adapters.join(", "))
+            }
+        )
+    } else {
+        String::new()
+    };
+    let out = out.replace("{GUESS}\n", &guess_note);
+    crate::config::Design::parse(&out, std::path::Path::new("sheet2toml-output.toml"))
+        .map_err(|e| anyhow::anyhow!("the drafted TOML does not load: {e:#}"))?;
     Ok(out)
 }
 
@@ -253,6 +402,64 @@ mod tests {
         assert_eq!(d.samples.len(), 4);
         assert_eq!(d.structures.len(), 2);
         assert_eq!(d.structures[1].template.slots(), vec![(crate::template::Slot::I7, 8)]);
+    }
+
+    #[test]
+    fn structures_from_options() {
+        let o = Options {
+            structure: Some("TruSeq_dual".into()),
+            per_project: vec![("Other".into(), "TruSeq_smallRNA".into())],
+            input: Some("/runs/R3".into()),
+            output: Some("/out/R3".into()),
+        };
+        let t = sheet_to_toml_with(V2, "s.csv", &o).unwrap();
+        assert!(!t.contains("guessed"));
+        assert!(t.contains("structure = \"TruSeq_smallRNA\""));
+        assert!(t.contains("input = \"/runs/R3\""));
+        // Dual structure for an i7-only project: refused, with the reason.
+        let bad = Options {
+            structure: Some("TruSeq_dual".into()),
+            ..Default::default()
+        };
+        let e = sheet_to_toml_with(V2, "s.csv", &bad).unwrap_err().to_string();
+        assert!(e.contains("does not load"), "{e}");
+        let unknown = Options {
+            structure: Some("Nope".into()),
+            ..Default::default()
+        };
+        assert!(sheet_to_toml_with(V2, "s.csv", &unknown).is_err());
+    }
+
+    #[test]
+    fn several_sheets_one_toml() {
+        let small = "[BCLConvert_Data]\nSample_ID,index,Sample_Project\n\
+                     m1,ACGTACGTAC,miRNA\nm2,TTGGCCAATT,miRNA\n";
+        let nx = "[BCLConvert_Data]\nSample_ID,index,index2,Sample_Project\n\
+                  d1,ACGTACGT,TTGGCCAA,DNA\n";
+        let sheets = [
+            SheetInput { text: V2, source: "a.csv", structure: None },
+            SheetInput { text: small, source: "b.csv", structure: Some("TruSeq_smallRNA".into()) },
+            SheetInput { text: nx, source: "c.csv", structure: Some("Nextera_dual".into()) },
+        ];
+        let o = Options {
+            structure: Some("TruSeq_dual".into()),
+            per_project: vec![("Other".into(), "TruSeq_single".into())],
+            ..Default::default()
+        };
+        let t = sheets_to_toml(&sheets, &o).unwrap();
+        assert!(!t.contains("guessed"));
+        let d = Design::parse(&t, Path::new("x.toml")).unwrap();
+        let st = |p: &str| {
+            let p = d.projects.iter().find(|x| x.name == p).unwrap();
+            d.structures[p.structure].name.clone()
+        };
+        assert_eq!(st("ABLG01"), "TruSeq_dual");
+        assert_eq!(st("Other"), "TruSeq_single");
+        assert_eq!(st("miRNA"), "TruSeq_smallRNA");
+        assert_eq!(st("DNA"), "Nextera_dual");
+        // Same project in two sheets: refused.
+        let dup = [sheets[0].clone(), SheetInput { source: "d.csv", ..sheets[0].clone() }];
+        assert!(sheets_to_toml(&dup, &o).is_err());
     }
 
     #[test]

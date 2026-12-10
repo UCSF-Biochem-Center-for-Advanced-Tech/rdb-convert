@@ -99,6 +99,19 @@ fn main() -> Result<()> {
                 let reads = sample_reads(inputs, cli.orientation_reads)?;
                 let dm = Demuxer::with_auto_orientation(d, &reads)?;
                 for v in &dm.votes {
+                    if v.fallback {
+                        eprintln!(
+                            "WARNING: {} {}: too few reads to tell the orientation ({} as written, \
+                             {} reverse-complemented in {} reads); using as_written. Set it in \
+                             the TOML if this project matters, or raise --orientation-reads.",
+                            dm.design.projects[v.project].name,
+                            v.slot.name(),
+                            v.as_written,
+                            v.revcomp,
+                            v.reads
+                        );
+                        continue;
+                    }
                     eprintln!(
                         "{} {} orientation: {} ({} of {} reads match as written, {} reverse-complemented)",
                         dm.design.projects[v.project].name,

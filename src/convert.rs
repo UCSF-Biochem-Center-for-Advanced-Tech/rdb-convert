@@ -1516,7 +1516,10 @@ pub fn write_demux_reports(
                 "{}\t{slot}\t{}\t{}\t{n}\t{a}\t{r}",
                 p.name,
                 if p.auto[k] { "auto" } else { p.orientation[k].name() },
-                p.orientation[k].name()
+                match v {
+                    Some(v) if v.fallback => "as_written (too few reads to tell)",
+                    _ => p.orientation[k].name(),
+                }
             )?;
         }
     }

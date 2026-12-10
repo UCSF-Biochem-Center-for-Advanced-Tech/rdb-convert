@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.0 (2026-12-09)
+
+### Added
+- `sheet2toml` takes several sheets, each as `SHEET=STRUCTURE`, into one run TOML;
+  `--structure NAME | PROJECT=NAME`; `--run-input` / `--run-output`. The TOML is checked to
+  load before it is written, and needs no editing when structures and paths are given.
+
+### Changed
+- `auto` index orientation: a project with too few reads in the sample to tell (under 100
+  matching either way) gets `as_written` with a warning instead of stopping the run; a real
+  conflict still stops it.
+- Header comment and "guessed" notes in sheet2toml output only where something was guessed.
+
 ## 0.2.0 (2026-12-09)
 
 ### Added

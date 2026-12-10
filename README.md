@@ -22,7 +22,7 @@ instruments. Reusing code from `sbx10x` (CAT's own) is fine.
 - RDB decoding: done. Format notes in `docs/rdb-format.md`.
 - Conversion without a sample sheet: done. Every read goes to
   `Undetermined_S0_L{lane}_SBX_001.fastq.gz`, as bcl-convert does with no sample sheet.
-- Version 0.2.0; see `CHANGELOG.md`.
+- Version 0.3.0; see `CHANGELOG.md`.
 - Demultiplexing: a run TOML (`--config`) gives read structures, projects
   and samples. Reads are matched to a structure, indexes read between constants (tolerating
   SBX insertions/deletions), assigned, classed full or partial, and trimmed to the insert.
@@ -49,17 +49,25 @@ columns), `demux_samples.tsv` (full/partial, index mismatches, which index assig
 counts every classified read before length filters; zero-count lengths omitted), and a copy of the
 config.
 
-From a BCL Convert sample sheet (v1 `[Data]` or v2 `[BCLConvert_Data]`), draft the TOML, review
-it, then run:
+From BCL Convert sample sheets (v1 `[Data]` or v2 `[BCLConvert_Data]`), build the run TOML.
+Give each sheet with its built-in structure; several sheets (e.g. one per library type) make
+one TOML:
 
 ```
-sheet2toml SampleSheet.csv -o run.toml     # projects from Sample_Project, indexes, orientation auto
-rdb-convert --config run.toml --check RUN_FOLDER
+sheet2toml rna.csv=TruSeq_dual mirna.csv=TruSeq_smallRNA \
+  --run-input RUN_FOLDER --run-output OUT_FOLDER -o run.toml
+rdb-convert --config run.toml
 ```
 
-The draft guesses each project's structure from the indexes present and `AdapterRead1`; check
-it (e.g. R3's GEX library ends in the small RNA adapter, which `TruSeq_dual` does not list, so
-its reads would mostly be called partial until the structure is edited).
+- Projects come from `Sample_Project` and must not repeat across sheets; repeated lane rows
+  are merged; Sample_IDs are made file-name safe (the original kept as `name`).
+- `--structure NAME` sets the structure for sheets that name none; `--structure PROJECT=NAME`
+  sets one project. Without any, the structure is guessed from the indexes and `AdapterRead1`
+  and marked `# guessed: check`.
+- Index orientations are `auto`. A project with too few reads in the sample to tell gets
+  `as_written` with a warning (and a note in `Reports/index_orientation.tsv`).
+- The TOML is checked to load before it is written (e.g. a dual-index structure for an i7-only
+  sheet is refused). With every structure and both run paths given, it runs as written.
 
 Built-in structures, usable by name without a `[structures]` entry; `[i5:*]`/`[i7:*]` take the
 project's index lengths. Named by adapter family, so DNA and RNA kits and Illumina single- and
