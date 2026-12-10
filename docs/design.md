@@ -219,3 +219,30 @@ within 3%).
 Remaining unassigned in rdb-convert: 12.1% no structure (P7 or the R2 adapter not found within
 the allowed errors, or runway over 10 bases), 1.3% no index match, 0.8% conflicts.
 
+
+### Precision against Illumina, and whether the second index matters (2026-12-10)
+
+Truth: the same CAT02 libraries sequenced on Illumina (lane 3). A full SBX read's first 28 bp
+(cell barcode + UMI) name one molecule; looked up exactly in each library's Illumina R1. Cell
+barcode alone is not usable as truth here (the 14 libraries' cells cover 42% of the 737K
+whitelist; chance hits made 7% of reads look wrong).
+
+| Reads | Right library |
+|---|---|
+| Both indexes match | 99.30% |
+| Assigned on one index, the other matching no sample (0.3.1 rule) | 98.10% |
+| Recovered by 30% instead of 20% errors in 5' constants | 98.6% |
+| Recovered by placing indexes from one 5' constant | 98.4% |
+
+Index conflicts (i7 and i5 name different samples, 0.85% of reads): Illumina agrees with i5
+in 70.4%, with i7 (the first index of a P7-first run) in 28.7%, neither 0.9%. Not read
+errors: the sheet's i7s (and i5s) are at least 3 edits apart, and in 88.5% of the i5-right
+conflicts the observed i7 matches the other sample's i7 exactly (98.1% are 3+ edits from the
+true sample's). The molecules carry a swapped end, most likely from amplifying pooled
+libraries (conversion), the same mechanism as Illumina index hopping. So the second index is
+kept and conflicts stay Undetermined. Partial reads (about 37% of assigned on CAT02) carry
+the same swaps undetected: about 0.6% of them, 0.2% of all reads.
+
+No-structure reads (12.1% before these changes), 1-in-60 sample: 27% under 60 bp, 41% with
+no library constant, 13% with only the 3' constants, ~8% with one 5' constant intact, ~13%
+recovered by the 30% rate. With both changes no_structure is 8.0%.

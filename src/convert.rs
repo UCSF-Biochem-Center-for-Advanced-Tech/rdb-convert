@@ -297,10 +297,13 @@ struct ChunkOut {
     stats: Option<Box<DemuxStats>>,
 }
 
+/// `suffix` goes on the read id itself (before the space), so aligners keep it in the
+/// read name: `:full` / `:partial` for demultiplexed reads.
 fn push_record(
     raw: &mut Vec<u8>,
     prefix: &str,
     id: &[u8],
+    suffix: &[u8],
     comment: &[u8],
     seq: &[u8],
     qual: &[u8],
@@ -311,6 +314,7 @@ fn push_record(
         raw.push(b':');
     }
     raw.extend_from_slice(id);
+    raw.extend_from_slice(suffix);
     if !comment.is_empty() {
         raw.push(b' ');
         raw.extend_from_slice(comment);
@@ -391,7 +395,7 @@ fn demux_read(
             stats.undetermined_too_short += 1;
             return (0, 1);
         }
-        push_record(&mut sc.raws[0], prefix, id, b"", &sc.seq, &sc.qual);
+        push_record(&mut sc.raws[0], prefix, id, b"", b"", &sc.seq, &sc.qual);
         sc.counts[0].0 += 1;
         sc.counts[0].1 += sc.seq.len() as u64;
         stats.undetermined_written += 1;
@@ -448,7 +452,8 @@ fn demux_read(
     } else {
         (&sc.seq[keep.clone()], &sc.qual[keep.clone()])
     };
-    push_record(&mut sc.raws[bin], prefix, id, &sc.comment, seq, qual);
+    let class: &[u8] = if call.full { b":full" } else { b":partial" };
+    push_record(&mut sc.raws[bin], prefix, id, class, &sc.comment, seq, qual);
     sc.counts[bin].0 += 1;
     sc.counts[bin].1 += keep.len() as u64;
     ss.written += 1;

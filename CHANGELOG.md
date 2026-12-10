@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.3.2 (2026-12-10)
+
+### Changed
+- Read ids of demultiplexed reads end in `:full` or `:partial` (in the name itself, not the
+  comment, so aligners keep it). Undetermined reads are unchanged.
+- Adapters are treated as landmarks, not evidence; the sample sheet decides:
+  - 5' constants allow 30% errors (was 20%);
+  - a read whose 5' side lacks one required constant is still parsed, its indexes placed from
+    the other constant (which must then match within two thirds of its allowance).
+  CAT02 chunk 1: 105.67M reads assigned (was 103.27M). Of the reads these add, 98.6% (30%
+  rate) and 98.4% (one landmark) are in the library Illumina puts them in (99.3% for reads
+  with both indexes). About 10% more CPU; wall time unchanged when reading is the limit.
+
+### Added
+- `demux_debug`: `DUMP=<reason>` writes the reads with that reason to stderr; prints how many
+  assigned reads were placed from one 5' constant.
+
+### Not changed, and why
+- Both indexes are still read. On CAT02, 0.85% of reads carry indexes of two different
+  samples; in 88.5% of these the "wrong" index matches another sample exactly (the sheet's
+  indexes are at least 3 edits apart), so the molecules themselves carry a swapped end
+  (pooled amplification before sequencing), not read errors. Illumina agrees with i5 in 70%
+  and with i7 in 29%, so neither index alone is conclusive; such reads stay Undetermined.
+
 ## 0.3.1 (2026-12-10)
 
 ### Added
