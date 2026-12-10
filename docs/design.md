@@ -40,10 +40,21 @@ Load-time checks: minimum indel-aware edit distance between sample indexes.
 One command. With no sample sheet every read goes to `Undetermined`; with a
 BCL Convert-format sample sheet reads are demultiplexed into samples.
 
-- `<out>/<Sample_Project>/{Sample_ID}_S{n}_L00{lane}_R1_001.fastq.gz`, R1 only.
-- Lane = SBX device + 1 (device_0..3 -> L001..L004). A `--no-lane-splitting`
-  equivalent merges devices into one file per sample.
-- `Undetermined_S0_L00{lane}_R1_001.fastq.gz` for unassigned reads.
+- `<out>/<Sample_Project>/{Sample_ID}_S{n}_L{lane:03}_SBX_001.fastq.gz`: bcl-convert's
+  layout with `SBX` in place of the read type `R1`. Anyone seeing the file can tell it is not
+  Illumina data, while the sample name (everything before `_S{n}_`), S number and lane still
+  parse the usual way. Strict R1/R2 parsers (Cell Ranger) reject it, which is right: they
+  cannot use a single full-length SBX read as-is. `--illumina-names` writes `_R1_` instead.
+- Lane = the physical sensor-module lane, read from the run's `*.summary.json`
+  (`Sensor Module` -> `Sensor Module Lane number used for the run queue`). Every
+  run so far is lane 1, but the field implies modules with several lanes, so it
+  is never hard-coded. If a run's RDBs ever span several lanes, files split by
+  lane as bcl-convert does; `--no-lane-splitting` merges them.
+- Devices (the four basecalling GPUs, see rdb-format.md) are merged by default:
+  each one is an interleaved quarter of the same sensor, not a physical region.
+  `--split-by-device` (for troubleshooting a GPU) adds a `_D{device+1:02}` field:
+  `{Sample_ID}_S{n}_L001_D01_SBX_001.fastq.gz`.
+- `Undetermined_S0_L{lane:03}_SBX_001.fastq.gz` for unassigned reads.
 - Read name: Roche name kept, plus an Illumina-style comment ` 1:N:0:<i7>+<i5>`.
 - `Reports/`: `Demultiplex_Stats.csv`, `Top_Unknown_Barcodes.csv`,
   `Adapter_Metrics.csv`, `fastq_list.csv`, copy of the sample sheet; same file

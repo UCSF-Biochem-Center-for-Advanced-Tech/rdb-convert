@@ -10,13 +10,15 @@
 //! 0x08  software version (NUL-padded string)
 //! 0x28  run name (NUL-padded string)
 //! 0x68  u32 cycle id (used in read names)
-//! 0x6c  u32 device index
+//! 0x6c  u8 device index (GPU, matches `capture/device_N`)
+//! 0x6d  u8 alternates 0/1 from block to block (meaning unknown)
 //! 0x70  u32 number of fields
 //! 0x80  u64 data length (bytes, starting at 0x1000)
 //! 0xa0  field table: per field, 64-byte name, u16 type, u64 bytes, u64 capacity
 //! ```
 //!
-//! Data region, fields in table order, each starting on a 4-byte boundary:
+//! Data region, fields in table order, each starting on an 8-byte boundary (the region is
+//! padded to a multiple of 8):
 //! `molecular_traces_count` (u32 n), `molecular_traces_size` (u32 offsets[n+1]),
 //! `molecular_traces` (2-bit bases), `molecular_traces_qscores` (2-bit qualities),
 //! `molecular_traces_read_length` (u32[n]), `mt_cell_index` (u32[n]).
@@ -46,6 +48,8 @@ pub struct BlockHeader {
     pub run_name: String,
     pub cycle_id: u32,
     pub device: u32,
+    /// Byte 0x6d: 0 and 1 on alternate blocks. Meaning unknown.
+    pub alternating: u8,
     pub data_len: u64,
     pub fields: Vec<Field>,
 }
@@ -90,8 +94,9 @@ fn u32_at(b: &[u8], o: usize) -> u32 {
 fn u64_at(b: &[u8], o: usize) -> u64 {
     u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
 }
-fn align4(x: usize) -> usize {
-    (x + 3) & !3
+/// Sections inside a block start on 8-byte boundaries.
+fn align8(x: usize) -> usize {
+    (x + 7) & !7
 }
 
 impl BlockHeader {
@@ -116,7 +121,8 @@ impl BlockHeader {
             software_version: cstr(&h[0x08..0x28]),
             run_name: cstr(&h[0x28..0x68]),
             cycle_id: u32_at(h, 0x68),
-            device: u32_at(h, 0x6c),
+            device: u32::from(h[0x6c]),
+            alternating: h[0x6d],
             data_len: u64_at(h, 0x80),
             fields,
         })
@@ -140,7 +146,7 @@ impl Block {
         ensure!(data.len() >= 4, "block data too short");
         let count = u32_at(&data, 0) as usize;
         let offsets_at = 4;
-        let seq_at = offsets_at + 4 * (count + 1);
+        let seq_at = align8(offsets_at + 4 * (count + 1));
         ensure!(seq_at <= data.len(), "offset table overruns block");
         let seq_len = u32_at(&data, offsets_at + 4 * count) as usize;
         ensure!(
@@ -148,10 +154,11 @@ impl Block {
             "sequence length {seq_len} disagrees with field table {}",
             header.fields[2].bytes
         );
-        let qual_at = align4(seq_at + seq_len);
-        let len_at = align4(qual_at + seq_len);
-        let cell_at = len_at + 4 * count;
-        let end = cell_at + 4 * count;
+        let qual_at = align8(seq_at + seq_len);
+        let len_at = align8(qual_at + seq_len);
+        let cell_at = align8(len_at + 4 * count);
+        // The data region is padded to a multiple of 8 bytes.
+        let end = align8(cell_at + 4 * count);
         ensure!(
             end == data.len(),
             "block layout ends at {end} but data length is {}",
@@ -194,15 +201,24 @@ impl Block {
     }
 }
 
+/// Append `len` decoded symbols from `packed` (2 bits each, most significant first) to `out`.
+fn unpack_append(packed: &[u8], len: usize, table: &[u8; 4], out: &mut Vec<u8>) {
+    let start = out.len();
+    out.reserve(len + 3);
+    for &byte in &packed[..len.div_ceil(4)] {
+        out.extend_from_slice(&[
+            table[(byte >> 6) as usize],
+            table[((byte >> 4) & 3) as usize],
+            table[((byte >> 2) & 3) as usize],
+            table[(byte & 3) as usize],
+        ]);
+    }
+    out.truncate(start + len);
+}
+
 fn unpack(packed: &[u8], len: usize, table: &[u8; 4], out: &mut Vec<u8>) {
     out.clear();
-    out.reserve(len);
-    for &byte in packed {
-        for shift in [6, 4, 2, 0] {
-            out.push(table[((byte >> shift) & 3) as usize]);
-        }
-    }
-    out.truncate(len);
+    unpack_append(packed, len, table, out);
 }
 
 impl SbxRead<'_> {
@@ -211,6 +227,14 @@ impl SbxRead<'_> {
     }
     pub fn qualities(&self, out: &mut Vec<u8>) {
         unpack(self.packed_qual, self.len, &QUALS, out);
+    }
+    /// Append the bases to `out` without clearing it.
+    pub fn append_sequence(&self, out: &mut Vec<u8>) {
+        unpack_append(self.packed_seq, self.len, &BASES, out);
+    }
+    /// Append the Phred+33 qualities to `out` without clearing it.
+    pub fn append_qualities(&self, out: &mut Vec<u8>) {
+        unpack_append(self.packed_qual, self.len, &QUALS, out);
     }
     /// 6-character id, as used in Roche read names.
     pub fn id(&self) -> [u8; 6] {
