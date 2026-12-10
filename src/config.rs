@@ -455,10 +455,13 @@ impl Design {
                 }
                 _ => {}
             }
-            let adapter_alts: Vec<String> = match tmpl.three.first() {
-                Some(Element::Fixed { alts, .. }) => alts.iter().map(|a| a.name.clone()).collect(),
-                _ => Vec::new(),
-            };
+            let adapter_alts: Vec<String> =
+                match tmpl.three_anchor().map(|(p, _)| &tmpl.three[p]) {
+                    Some(Element::Fixed { alts, .. }) => {
+                        alts.iter().map(|a| a.name.clone()).collect()
+                    }
+                    _ => Vec::new(),
+                };
             let pi = projects.len();
             projects.push(Project {
                 name: pname.clone(),

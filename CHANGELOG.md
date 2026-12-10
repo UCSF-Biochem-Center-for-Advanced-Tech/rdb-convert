@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.4 (2026-12-10)
+
+### Added
+- Indexes directly after the insert, before the 3' adapter: `[ins] [i7:12] {End}`, as in
+  native SBX simplex libraries (sample id on each side of the insert). They are placed back
+  from the 3' adapter (found whole, as a prefix at the read end, or from a later constant).
+  Tested on synthetic reads; output for existing templates is byte-identical (R3, CAT02).
+
+### Changed
+- Documentation states that only simplex runs are supported (duplex SBX-D: XOOS `demux`).
+
 ## 0.3.3 (2026-12-10)
 
 ### Changed
