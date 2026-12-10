@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- README: for single-cell libraries, the cell barcode is at position 0 only when the read has
+  no indel at or inside it; single-cell output needs a barcode-aware step that tolerates indels.
+
 ## 0.3.4 (2026-12-10)
 
 ### Added

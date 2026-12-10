@@ -412,7 +412,12 @@ Details in [`docs/design.md`](docs/design.md); RDB format notes in
 - **Native SBX simplex libraries** are supported by the template language (tested on
   synthetic reads) but not yet validated on a real run.
 - **No UMI or cell-barcode extraction yet** (`[umi:N]`, `[cb:N]` in templates are planned).
-  Cell barcodes and UMIs stay in the insert, where downstream tools find them.
+  Cell barcodes and UMIs stay in the insert. For single-cell libraries (e.g. 10x), the trim
+  is exact, but the barcode is at position 0 only when the read has no insertion or deletion
+  at the primer–barcode junction or inside the barcode, which is common in SBX reads. On a
+  10x Multiome GEX library, at most 28% of full reads had a whitelist barcode (within one
+  mismatch) at position 0. Cell Ranger and similar tools correct substitutions, not indels,
+  so single-cell output needs a barcode-aware step that tolerates indels (e.g. morselle).
 - Combinatorial sheets (samples sharing an index) need reads that reach both indexes;
   partial reads of such samples go to Undetermined.
 
