@@ -388,10 +388,33 @@ pub fn builtin_structures() -> IndexMap<String, String> {
             "TruSeq_smallRNA",
             "[lead:0-10] {P5} {SmallRNA_5p} [ins] {SmallRNA_R2} [i7:*] {P7rc}?",
         ),
+        // 10x Genomics, dual index. 3' and 5' kits differ only inside the insert (3': cell
+        // barcode 16 + UMI 12; 5': cell barcode 16 + UMI 10 + TSO), which is not parsed yet.
+        (
+            "TenX_3p",
+            "[lead:0-10] {P5} [i5:*] {TruSeqR1} [ins] {TruSeqR2} [i7:*] {P7rc}?",
+        ),
+        (
+            "TenX_5p",
+            "[lead:0-10] {P5} [i5:*] {TruSeqR1} [ins] {TruSeqR2} [i7:*] {P7rc}?",
+        ),
+        // 10x Flex v2: gene expression ends in small RNA R2, feature barcode / guide (GDO)
+        // libraries in TruSeq R2; give each sample's `adapter_3p` to check which it has.
+        (
+            "TenX_Flex",
+            "[lead:0-10] {P5} [i5:*] {TruSeqR1} [ins] ({SmallRNA_R2}|{TruSeqR2}) [i7:*] {P7rc}?",
+        ),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
     .collect()
+}
+
+/// Built-in default for `trim`, where it differs from the run's. 10x structures write whole
+/// reads: single-cell tools find the cell barcode from the Read 1 primer (or a fixed position),
+/// both lost or shifted by trimming.
+pub fn builtin_trim(name: &str) -> Option<bool> {
+    name.starts_with("TenX_").then_some(false)
 }
 
 #[cfg(test)]

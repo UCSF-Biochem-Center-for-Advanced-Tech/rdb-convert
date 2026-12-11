@@ -4,7 +4,8 @@
 //! Choices made for the draft (each marked in the output):
 //! - one project per `Sample_Project` (or `Project` when the sheet has none);
 //! - structure from the indexes present and the adapter in the settings: `index` + `index2`
-//!   -> `TruSeq_dual` (or `Nextera_dual` for a Nextera adapter), `index` only ->
+//!   -> `TruSeq_dual` (or `Nextera_dual` for a Nextera adapter; `TenX_3p` / `TenX_5p` when
+//!   Read 1 is 28 / 26 cycles, 10x cell barcode + UMI), `index` only ->
 //!   `TruSeq_single`, `index2` only -> an i5-only structure to fill in;
 //! - index orientations `auto` (decided from the reads at run time; sheets differ in how they
 //!   write i5);
@@ -56,6 +57,8 @@ struct Parsed {
     notes: Vec<String>,
     adapter: String,
     nextera: bool,
+    /// Read 1 length from `[Reads]` (v2 `Read1Cycles`, or v1's first number).
+    read1: Option<u32>,
 }
 
 fn parse_sheet(text: &str, source: &str) -> Result<Parsed> {
@@ -64,6 +67,7 @@ fn parse_sheet(text: &str, source: &str) -> Result<Parsed> {
     let mut header: Option<Vec<String>> = None;
     let mut data_section = String::new();
     let mut rows: Vec<IndexMap<String, String>> = Vec::new();
+    let mut read1: Option<u32> = None;
     for raw in text.lines() {
         let line = raw.trim_start_matches('\u{feff}').trim();
         if line.trim_matches(',').is_empty() {
@@ -79,6 +83,13 @@ fn parse_sheet(text: &str, source: &str) -> Result<Parsed> {
         }
         let c = cells(line);
         match section.as_str() {
+            "Reads" => {
+                if c[0] == "Read1Cycles" {
+                    read1 = c.get(1).and_then(|x| x.parse().ok());
+                } else if let (None, Ok(n)) = (read1, c[0].parse()) {
+                    read1 = Some(n);
+                }
+            }
             "Settings" | "BCLConvert_Settings" if c.len() >= 2 => {
                 settings.insert(c[0].clone(), c[1].clone());
             }
@@ -144,6 +155,7 @@ fn parse_sheet(text: &str, source: &str) -> Result<Parsed> {
         notes,
         adapter,
         nextera,
+        read1,
     })
 }
 
@@ -286,6 +298,8 @@ pub fn sheets_to_toml(sheets: &[SheetInput], opts: &Options) -> Result<String> {
             .or(opts.structure.as_deref());
         let guessed = match (has7, has5) {
             (true, true) if nextera => "Nextera_dual",
+            (true, true) if ps.read1 == Some(28) => "TenX_3p",
+            (true, true) if ps.read1 == Some(26) => "TenX_5p",
             (true, true) => "TruSeq_dual",
             (true, false) => "TruSeq_single",
             (false, true) => {
@@ -303,7 +317,14 @@ pub fn sheets_to_toml(sheets: &[SheetInput], opts: &Options) -> Result<String> {
                 if !ps.adapter.is_empty() {
                     guess_adapters.push(ps.adapter.clone());
                 }
-                (guessed, "   # guessed: check")
+                (
+                    guessed,
+                    match guessed {
+                        "TenX_3p" => "   # guessed (Read 1 = 28 cycles): check; Flex: TenX_Flex",
+                        "TenX_5p" => "   # guessed (Read 1 = 26 cycles): check",
+                        _ => "   # guessed: check",
+                    },
+                )
             }
         };
         body.push_str(&format!(
@@ -343,8 +364,9 @@ pub fn sheets_to_toml(sheets: &[SheetInput], opts: &Options) -> Result<String> {
     }
     out.push_str(
         "\n# Built-in structures (no [structures] entry needed): TruSeq_dual, TruSeq_single,\n\
-         # Nextera_dual, TruSeq_smallRNA. Define your own under [structures.NAME] (see the\n\
-         # README), or give a built-in name a [structures] entry to change e.g. strands.\n",
+         # Nextera_dual, TruSeq_smallRNA, TenX_3p, TenX_5p, TenX_Flex (10x: whole reads written,\n\
+         # trim = false). Define your own under [structures.NAME] (see the README), or give a\n\
+         # built-in name a [structures] entry to change e.g. strands.\n",
     );
     if need_custom {
         out.push_str(
@@ -355,7 +377,7 @@ pub fn sheets_to_toml(sheets: &[SheetInput], opts: &Options) -> Result<String> {
         );
     }
     out.push_str(&body);
-    let guess_note = if body.contains("# guessed: check") {
+    let guess_note = if body.contains("   # guessed") {
         format!(
             "# Structures marked \"guessed\" come from the indexes present{}: check them,\n\
              # or give sheet2toml --structure.\n",
@@ -389,6 +411,17 @@ mod tests {
         1,GDO,CACCGCACCA,ATTGACAGTC,ABLG01\n\
         1,lib_a,ACGTACGT,,Other\n\
         1,lib_b,TTGGCCAA,,Other\n";
+
+    #[test]
+    fn tenx_guessed_from_read1_cycles() {
+        let v2 = V2.replace("[BCLConvert_Settings]", "[Reads]\nRead1Cycles,28\nRead2Cycles,90\n\n[BCLConvert_Settings]");
+        let t = sheet_to_toml(&v2, "SampleSheet.csv").unwrap();
+        assert!(t.contains("structure = \"TenX_3p\"   # guessed (Read 1 = 28 cycles)"));
+        assert!(t.contains("structure = \"TruSeq_single\""));
+        let v1 = V2.replace("[BCLConvert_Settings]", "[Reads]\n26\n90\n\n[BCLConvert_Settings]");
+        let t = sheet_to_toml(&v1, "SampleSheet.csv").unwrap();
+        assert!(t.contains("structure = \"TenX_5p\""));
+    }
 
     #[test]
     fn v2_sheet_round_trips() {

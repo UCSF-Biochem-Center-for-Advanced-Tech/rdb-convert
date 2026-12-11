@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use crate::align::Pattern;
 use crate::align::{edit_distance, revcomp};
 use crate::template::{
-    Element, ErrorRates, Slot, Template, builtin_constants, builtin_structures,
+    Element, ErrorRates, Slot, Template, builtin_constants, builtin_structures, builtin_trim,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
@@ -103,17 +103,14 @@ struct RunSection {
     lane: Option<u32>,
     #[serde(default)]
     min_trimmed_length: usize,
-    #[serde(default = "yes")]
-    trim: bool,
+    /// Default for every project; a structure's or project's own `trim` wins.
+    trim: Option<bool>,
     #[serde(default)]
     partial_reads: PartialReads,
     #[serde(default = "six")]
     min_adapter_overlap: usize,
 }
 
-fn yes() -> bool {
-    true
-}
 fn six() -> usize {
     6
 }
@@ -134,12 +131,16 @@ struct StructureSection {
     strands: Strands,
     #[serde(default)]
     reverse_reads: ReverseReads,
+    /// Trim reads of this structure (overrides `[run] trim` and the built-in default).
+    trim: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProjectSection {
     structure: String,
+    /// Trim this project's reads (overrides the structure's and the run's `trim`).
+    trim: Option<bool>,
     #[serde(default)]
     i5_orientation: Orientation,
     #[serde(default)]
@@ -170,6 +171,8 @@ pub struct Structure {
     pub reverse: Option<Template>,
     pub reverse_reads: ReverseReads,
     pub min_adapter_overlap: usize,
+    /// `trim` set for the structure, or its built-in default (10x structures: false).
+    pub trim: Option<bool>,
     /// Samples (indexes into `Design::samples`) using this structure.
     pub samples: Vec<usize>,
 }
@@ -181,6 +184,8 @@ pub struct Project {
     pub index_required: IndexRequired,
     pub mismatches: u32,
     pub partial_reads: PartialReads,
+    /// Write the insert only (true) or the whole read (false).
+    pub trim: bool,
     /// [i5, i7] as used (auto resolved, or as_written while unresolved).
     pub orientation: [Orientation; 2],
     /// Was the orientation set to auto in the TOML?
@@ -210,6 +215,8 @@ pub struct Sample {
     pub mismatches: u32,
     pub index_required: IndexRequired,
     pub partial_reads: PartialReads,
+    /// Write the insert only (true) or the whole read (false); the project's setting.
+    pub trim: bool,
 }
 
 pub fn slot_ix(s: Slot) -> usize {
@@ -227,7 +234,6 @@ pub struct Design {
     pub output: Option<PathBuf>,
     pub lane: Option<u32>,
     pub min_trimmed_length: usize,
-    pub trim: bool,
     pub constants: IndexMap<String, String>,
     pub structures: Vec<Structure>,
     pub projects: Vec<Project>,
@@ -319,6 +325,7 @@ impl Design {
             error_rate_3p: None,
             strands: Strands::default(),
             reverse_reads: ReverseReads::default(),
+            trim: None,
         };
         for (pname, p) in &f.projects {
             let s = match f.structures.get(&p.structure) {
@@ -403,6 +410,11 @@ impl Design {
                 reverse,
                 reverse_reads: s.reverse_reads,
                 min_adapter_overlap: s.min_adapter_overlap.unwrap_or(f.run.min_adapter_overlap),
+                trim: s.trim.or(if s.template.is_none() {
+                    builtin_trim(&p.structure)
+                } else {
+                    None
+                }),
                 samples: Vec::new(),
             });
         }
@@ -462,6 +474,11 @@ impl Design {
                     }
                     _ => Vec::new(),
                 };
+            let trim = p
+                .trim
+                .or(structures[si].trim)
+                .or(f.run.trim)
+                .unwrap_or(true);
             let pi = projects.len();
             projects.push(Project {
                 name: pname.clone(),
@@ -469,6 +486,7 @@ impl Design {
                 index_required: p.index_required,
                 mismatches: p.index_mismatches,
                 partial_reads: p.partial_reads.unwrap_or(f.run.partial_reads),
+                trim,
                 orientation,
                 auto,
             });
@@ -570,6 +588,7 @@ impl Design {
                     mismatches: p.index_mismatches,
                     index_required: p.index_required,
                     partial_reads: p.partial_reads.unwrap_or(f.run.partial_reads),
+                    trim,
                 });
             }
         }
@@ -615,7 +634,6 @@ impl Design {
             output: f.run.output,
             lane: f.run.lane,
             min_trimmed_length: f.run.min_trimmed_length,
-            trim: f.run.trim,
             constants,
             structures,
             projects,
@@ -645,6 +663,47 @@ mod tests {
         assert_eq!(liu.index[0].as_deref(), Some(b"TCGCCTTA".as_slice()));
         assert_eq!(liu.index[1], None);
         assert_eq!(liu.s_num, 3);
+    }
+
+    /// `trim`: project, then structure (or a built-in's default), then run, then true.
+    #[test]
+    fn trim_per_project_and_structure() {
+        let load = |run: &str, extra: &str| {
+            let text = format!(
+                "[run]\n{run}\n{extra}\n\
+                 [projects.Plain]\nstructure = \"TruSeq_dual\"\n\
+                 samples = [{{ id = \"a\", i5 = \"ACGTACGTAA\", i7 = \"TTGGCCAATT\" }}]\n\
+                 [projects.Cells]\nstructure = \"TenX_3p\"\n\
+                 samples = [{{ id = \"b\", i5 = \"GGTTAACCGG\", i7 = \"CATGCATGCA\" }}]\n\
+                 [projects.Flex]\nstructure = \"TenX_Flex\"\ntrim = true\n\
+                 samples = [{{ id = \"c\", i5 = \"TACGATCGAT\", i7 = \"AGTCAGTCAG\" }}]\n"
+            );
+            let d = Design::parse(&text, Path::new("t.toml")).unwrap();
+            d.samples.iter().map(|s| s.trim).collect::<Vec<_>>()
+        };
+        // Default: trim, except 10x built-ins; a project's own setting wins.
+        assert_eq!(load("", ""), [true, false, true]);
+        // A run-wide setting does not override a built-in's default...
+        assert_eq!(load("trim = true", ""), [true, false, true]);
+        assert_eq!(load("trim = false", ""), [false, false, true]);
+        // ...but a [structures] entry does.
+        assert_eq!(
+            load("", "[structures.TenX_3p]\ntrim = true"),
+            [true, true, true]
+        );
+        // The three 10x built-ins parse; Flex allows either 3' adapter.
+        let text = load_text_flex();
+        let d = Design::parse(&text, Path::new("t.toml")).unwrap();
+        assert_eq!(d.samples[0].adapter_3p.as_deref(), Some("SmallRNA_R2"));
+    }
+
+    fn load_text_flex() -> String {
+        "[run]\n[projects.F]\nstructure = \"TenX_Flex\"\nsamples = [\n\
+         { id = \"gex\", i5 = \"ACGTACGTAA\", i7 = \"TTGGCCAATT\", adapter_3p = \"SmallRNA_R2\" },\n\
+         { id = \"gdo\", i5 = \"GGTTAACCGG\", i7 = \"CATGCATGCA\", adapter_3p = \"TruSeqR2\" },\n]\n\
+         [projects.G]\nstructure = \"TenX_5p\"\n\
+         samples = [{ id = \"v\", i5 = \"TACGATCGAT\", i7 = \"AGTCAGTCAG\" }]\n"
+            .into()
     }
 
     fn with(project: &str) -> String {

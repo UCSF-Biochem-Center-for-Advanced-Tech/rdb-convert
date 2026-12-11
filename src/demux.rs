@@ -1092,8 +1092,8 @@ mod tests {
         let forward_only = Demuxer::new(design());
         let both = Demuxer::new(r3_with(|t| {
             t.replace(
-                "[structures.TruSeq_dual]\n",
-                "[structures.TruSeq_dual]\nstrands = \"both\"\n",
+                "[structures.TenX_Flex]\n",
+                "[structures.TenX_Flex]\nstrands = \"both\"\n",
             )
         }));
         assert!(both.design.structures[0].reverse.is_some());
@@ -1111,8 +1111,9 @@ mod tests {
         assert_eq!(both.design.samples[c.sample.unwrap()].id, "ABLG01_GEX");
         assert_eq!(&read[c.insert.clone()], rc(INSERT));
         assert_eq!(c.used, [true, true]);
-        // The 3' adapter seen is reported against the forward alternatives: SmallRNA_R2 = 1.
-        assert_eq!(c.alt, Some(1));
+        // The 3' adapter seen is reported against the forward alternatives (TenX_Flex lists
+        // SmallRNA_R2 first).
+        assert_eq!(c.alt, Some(0));
         // Partial from the P7 end: stops inside the insert; i7 alone identifies GEX.
         let read = format!("CAACAA{}", &rc(&molecule)[..120]);
         let c = both.classify(read.as_bytes());
@@ -1180,8 +1181,8 @@ samples = [
     fn one_landmark_places_the_index() {
         let both = Demuxer::new(r3_with(|t| {
             t.replace(
-                "[structures.TruSeq_dual]\n",
-                "[structures.TruSeq_dual]\nstrands = \"both\"\n",
+                "[structures.TenX_Flex]\n",
+                "[structures.TenX_Flex]\nstrands = \"both\"\n",
             )
         }));
         let molecule = format!("{P5}TGTTATCGTT{R1}{INSERT}{SRNA}GTCACGGGTG{P7RC}");
