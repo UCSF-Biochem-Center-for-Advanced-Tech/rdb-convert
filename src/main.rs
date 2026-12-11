@@ -19,7 +19,7 @@ use rdb_convert::run::{Naming, RdbInput, discover, is_fastq, read_summary};
 /// demultiplexed into `<Project>/<Sample>_S<n>_L{lane}_SBX_001.fastq.gz`, trimmed to the
 /// insert. Files are BGZF-compressed gzip and identical on every run.
 #[derive(Parser)]
-#[command(version, about)]
+#[command(version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("RDB_CONVERT_GIT_COMMIT"), ")"), about)]
 struct Cli {
     /// A run folder (the one holding `capture/`), or individual PrimaryAnalysis_*.rdb files.
     /// With --config, defaults to the config's `run.input`.
@@ -361,7 +361,7 @@ fn print_design(d: &Design) {
             _ => "-".into(),
         };
         println!(
-            "S{:<3} {:<12} {:<32} {:<12} i5 {:<24} i7 {:<24} {:?} mm={} partial={:?}",
+            "S{:<3} {:<12} {:<32} {:<12} i5 {:<24} i7 {:<24} {:?} mm={} partial={:?} trim={}",
             s.s_num,
             d.projects[s.project].name,
             s.id,
@@ -370,7 +370,8 @@ fn print_design(d: &Design) {
             show(1),
             s.index_required,
             s.mismatches,
-            s.partial_reads
+            s.partial_reads,
+            s.trim
         );
     }
 }

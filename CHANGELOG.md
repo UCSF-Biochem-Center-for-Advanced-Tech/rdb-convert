@@ -1,10 +1,26 @@
 # Changelog
 
-## Unreleased
+## 0.3.5 (2026-12-10)
+
+### Added
+- `trim` per project and per structure, overriding `[run] trim`: one run can write whole reads
+  for a single-cell project and trimmed inserts for the rest. Precedence: project, structure
+  (or a built-in's default), run, then `true`.
+- Built-in structures `TenX_3p`, `TenX_5p` (same template; they differ only inside the
+  insert) and `TenX_Flex` (3' adapter small RNA R2 or TruSeq R2, per sample). They default to
+  `trim = false`: trimming removes the Read 1 primer single-cell tools use to find the barcode
+  (on R3 ABLG01 GEX, morselle wrote 0.2% of trimmed reads as pairs, 75.1% of whole reads).
+- `sheet2toml` guesses `TenX_3p` / `TenX_5p` for dual-index sheets with Read 1 = 28 / 26 cycles.
+- The git commit is recorded in `--version` and `rdb_convert_info.tsv` (`git_commit`), so
+  builds with the same version number can be told apart.
+- `--check` shows each sample's `trim`.
 
 ### Changed
 - README: for single-cell libraries, the cell barcode is at position 0 only when the read has
   no indel at or inside it; single-cell output needs a barcode-aware step that tolerates indels.
+- README: `TruSeq_dual` no longer lists 10x kits (use the `TenX_*` structures).
+
+Output for existing configs is byte-identical to 0.3.4 (R3 and CAT02 subsets).
 
 ## 0.3.4 (2026-12-10)
 

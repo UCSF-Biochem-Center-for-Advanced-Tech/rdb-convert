@@ -14,7 +14,7 @@ use std::path::PathBuf;
 /// --run-input/--run-output given, the TOML runs as written:
 /// rdb-convert --config run.toml
 #[derive(Parser)]
-#[command(version)]
+#[command(name = "sheet2toml", version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("RDB_CONVERT_GIT_COMMIT"), ")"))]
 struct Cli {
     /// Sample sheets: SHEET or SHEET=STRUCTURE. Projects must not repeat across sheets.
     #[arg(required = true)]

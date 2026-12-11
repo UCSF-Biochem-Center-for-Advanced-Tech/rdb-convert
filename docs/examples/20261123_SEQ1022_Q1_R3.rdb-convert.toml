@@ -26,10 +26,12 @@ SmallRNA_R2 = "TGGAATTCTCGGGTGCCAAGGAACTCCAGTCAC"
 LiuR1       = "CGCGTATCCCTTGGAGAACCACCTTGTTGG"
 Liu_3p      = "GTTTAAGAGCTAAGCTGGAAACAGCCGGCCGC"
 
-# 10x Flex, dual index. The 3' adapter depends on the sample (set per sample below), so the
-# template allows either; a read whose 3' adapter disagrees with its sample is counted.
-[structures.TruSeq_dual]
-template = "[lead:0-10] {P5} [i5:10] {TruSeqR1} [ins] ({TruSeqR2}|{SmallRNA_R2}) [i7:10] {P7rc}?"
+# 10x Flex v2, dual index: the built-in TenX_Flex
+#   [lead:0-10] {P5} [i5:*] {TruSeqR1} [ins] ({SmallRNA_R2}|{TruSeqR2}) [i7:*] {P7rc}?
+# The 3' adapter depends on the sample (set per sample below); a read whose 3' adapter
+# disagrees with its sample is counted. Whole reads are written (trim = false, the 10x
+# default), so single-cell tools can find the cell barcode; the Liu project stays trimmed.
+[structures.TenX_Flex]
 # strands = "both"   # if molecules could also be read from the P7 end (R3: ~20 in 800k reads)
 
 # Liu V3 dual guide: i5 only, no i7.
@@ -37,7 +39,7 @@ template = "[lead:0-10] {P5} [i5:10] {TruSeqR1} [ins] ({TruSeqR2}|{SmallRNA_R2})
 template = "[lead:0-10] {P5} [i5:8] {LiuR1} [ins] {Liu_3p}?"
 
 [projects.ABLG01]
-structure = "TruSeq_dual"
+structure = "TenX_Flex"
 i5_orientation = "revcomp"     # sheet i5 written for the NovaSeq; "auto" also finds this
 i7_orientation = "as_written"
 index_mismatches = 1

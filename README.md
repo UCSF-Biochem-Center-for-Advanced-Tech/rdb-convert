@@ -213,7 +213,7 @@ One TOML per run, with four sections. Generate it with `sheet2toml`, or write it
 | `output` | | Output folder (or `-o`) |
 | `lane` | from `*.summary.json` | Lane number in file names |
 | `min_trimmed_length` | 0 | Drop assigned reads shorter than this after trimming |
-| `trim` | `true` | `false` writes whole reads instead of the insert |
+| `trim` | `true` | `false` writes whole reads instead of the insert. Default for every project; a structure's or project's own `trim` (or a 10x built-in's `false`) wins |
 | `partial_reads` | `"include"` | `include` (with the full reads), `exclude` (counted, not written), `separate` (`<Project>/partial/`) |
 | `min_adapter_overlap` | 6 | Bases of the 3' adapter needed at the end of a read to call it full |
 
@@ -268,6 +268,7 @@ read).
 | `error_rate_5p` | 0.3 | Edits allowed in 5' constants, as a share of their length |
 | `error_rate_3p` | 0.15 | Edits allowed in 3' constants |
 | `min_adapter_overlap` | `[run]` value | Per structure |
+| `trim` | `[run]` value (10x built-ins: `false`) | Per structure |
 
 Built-in structures, usable by name without a `[structures]` entry (a `[structures.NAME]`
 entry with the same name replaces one, or without `template` only changes its settings).
@@ -276,10 +277,20 @@ share them:
 
 | Name | Template | Kits |
 |---|---|---|
-| `TruSeq_dual` | `[lead:0-10] {P5} [i5:*] {TruSeqR1} [ins] {TruSeqR2} [i7:*] {P7rc}?` | TruSeq DNA/RNA UD, xGen UDI, 10x 3' / Multiome GEX |
+| `TruSeq_dual` | `[lead:0-10] {P5} [i5:*] {TruSeqR1} [ins] {TruSeqR2} [i7:*] {P7rc}?` | TruSeq DNA/RNA UD, xGen UDI |
 | `TruSeq_single` | `[lead:0-10] {TruSeq_P5R1} [ins] {TruSeqR2} [i7:*] {P7rc}?` | TruSeq LT (i7 only) |
 | `Nextera_dual` | `[lead:0-10] {P5} [i5:*] {NexteraR1} [ins] {Nextera_3p} [i7:*] {P7rc}?` | Nextera XT, Illumina DNA Prep, Illumina Stranded mRNA/Total RNA |
 | `TruSeq_smallRNA` | `[lead:0-10] {P5} {SmallRNA_5p} [ins] {SmallRNA_R2} [i7:*] {P7rc}?` | TruSeq Small RNA |
+| `TenX_3p` | `[lead:0-10] {P5} [i5:*] {TruSeqR1} [ins] {TruSeqR2} [i7:*] {P7rc}?` | 10x 3' GEX, Multiome GEX, 3' Feature Barcode / CRISPR |
+| `TenX_5p` | same as `TenX_3p` | 10x 5' GEX, V(D)J, 5' Feature Barcode |
+| `TenX_Flex` | `[lead:0-10] {P5} [i5:*] {TruSeqR1} [ins] ({SmallRNA_R2}\|{TruSeqR2}) [i7:*] {P7rc}?` | 10x Flex v2: GEX ends in small RNA R2, Feature Barcode / guide (GDO) in TruSeq R2; set each sample's `adapter_3p` |
+
+The 10x structures write **whole reads** (`trim = false`): single-cell tools find the cell
+barcode from the Read 1 primer or a fixed position, both lost or shifted by trimming. Set
+`trim = true` on the project (or the structure) to write the insert instead. `TenX_3p` and
+`TenX_5p` differ only inside the insert (3': cell barcode 16 + UMI 12; 5': cell barcode 16 +
+UMI 10 + template-switch oligo), which is not parsed yet. `sheet2toml` picks `TenX_3p` for a
+dual-index sheet with Read 1 = 28 cycles and `TenX_5p` for 26; use `TenX_Flex` by hand.
 
 ### `[projects.NAME]`
 
@@ -292,6 +303,7 @@ A project (output folder) and its samples. All samples of a project share one st
 | `index_mismatches` | 1 | Edits allowed per index (insertions and deletions included) |
 | `index_required` | `"unique"` | `unique`: one index that identifies the sample on its own is enough; an index matching no sample is ignored; one matching another sample is a conflict. `unique_strict`: every index read must match. `all`: every index the sample has must be read and match. `i5` / `i7`: only that index is used |
 | `partial_reads` | `[run]` value | Per project |
+| `trim` | structure's value | Per project, e.g. whole reads for a 10x project and trimmed inserts for the rest of the run |
 | `samples` | | List of `{ id, name?, i5?, i7?, adapter_3p? }` |
 
 Sample fields: `id` (file name), `name` (reported; defaults to `id`), `i5` / `i7` (as in the

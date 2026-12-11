@@ -184,7 +184,6 @@ struct DemuxPlan<'a> {
     bin_main: Vec<usize>,
     bin_partial: Vec<Option<usize>>,
     n_bins: usize,
-    trim: bool,
     min_trimmed: usize,
 }
 
@@ -274,7 +273,6 @@ fn make_demux_targets<'a>(
         bin_main,
         bin_partial,
         n_bins: bins.len(),
-        trim: d.trim,
         min_trimmed: d.min_trimmed_length,
     };
     Ok((targets, plan))
@@ -403,7 +401,7 @@ fn demux_read(
     };
     let s = &d.samples[si];
     let ss = &mut stats.samples[si];
-    let keep = if plan.trim {
+    let keep = if s.trim {
         call.insert.clone()
     } else {
         0..sc.seq.len()
@@ -1259,6 +1257,7 @@ pub fn write_reports(
     let mut f = BufWriter::new(File::create(rep.join("rdb_convert_info.tsv"))?);
     let kv: Vec<(&str, String)> = vec![
         ("rdb_convert_version", env!("CARGO_PKG_VERSION").into()),
+        ("git_commit", env!("RDB_CONVERT_GIT_COMMIT").into()),
         ("command", info.command.clone()),
         ("run_name", h.map_or(String::new(), |h| h.run_name.clone())),
         (
