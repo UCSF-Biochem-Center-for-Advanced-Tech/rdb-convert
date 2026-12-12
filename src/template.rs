@@ -267,8 +267,18 @@ impl Template {
         Ok(t)
     }
 
-    /// Prepare the first 5' constant for reads that start inside it.
+    /// Prepare the first 5' constant for reads that start inside it, when it is the only
+    /// required 5' constant (runway-anchored designs). With a second one, a damaged first
+    /// constant is placed from it instead (one landmark), and clipping would only cost time.
     fn prepare_clips(&mut self) {
+        let required = self
+            .five
+            .iter()
+            .filter(|e| matches!(e, Element::Fixed { optional: false, .. }))
+            .count();
+        if required != 1 {
+            return;
+        }
         if let Some(Element::Fixed { alts, .. }) = self
             .five
             .iter_mut()
