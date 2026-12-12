@@ -217,7 +217,8 @@ One TOML per run, with four sections. Generate it with `sheet2toml`, or write it
 | `trim` | `true` | `false` writes whole reads instead of the insert. Default for every project; a structure's or project's own `trim` (or a 10x built-in's `false`) wins |
 | `partial_reads` | `"include"` | `include` (with the full reads), `exclude` (counted, not written), `separate` (`<Project>/partial/`) |
 | `min_adapter_overlap` | 6 | Bases of the 3' adapter needed at the end of a read to call it full |
-| `max_index_chance` | 0.05 | An index slot is *dense* when more than this share of random windows lies within some sample's allowance (large sheets, short indexes). On a dense slot a call resting on one index needs it exact. `1.0` turns this off |
+| `max_index_chance` | 0.05 | An index slot is *dense* when more than this share of random windows lies within some sample's allowance (large sheets, short indexes). On a dense slot a call resting on one of a sample's two indexes needs it exact. `1.0` turns this off |
+| `rescue_3p` | `true` | Reads with no 5' side (they start inside the insert) are assigned by an index after the 3' adapter, e.g. i7. Default for every structure |
 
 ### `[constants]`
 
@@ -271,6 +272,7 @@ read).
 | `error_rate_3p` | 0.15 | Edits allowed in 3' constants |
 | `min_adapter_overlap` | `[run]` value | Per structure |
 | `trim` | `[run]` value (10x built-ins: `false`) | Per structure |
+| `rescue_3p` | `[run]` value | Per structure. Rescued 10x reads have no cell barcode (it sits at the lost 5' end): harmless to single-cell tools, but `false` keeps them out of the sample files |
 
 Built-in structures, usable by name without a `[structures]` entry (a `[structures.NAME]`
 entry with the same name replaces one, or without `template` only changes its settings).
@@ -312,8 +314,11 @@ Sample fields: `id` (file name), `name` (reported; defaults to `id`), `i5` / `i7
 sample sheet; at least one), `adapter_3p` (the constant this sample's 3' adapter should be,
 when the template allows several: reads with another are counted in `demux_samples.tsv`).
 
-Samples whose indexes are too similar to tell apart with the allowed edits are refused when
-the config loads.
+Samples whose indexes are too similar to tell apart with the allowed edits get fewer: both
+drop to floor((d - 1) / 2) edits, d being the larger distance over the indexes they have, and
+a note is printed (the per-sample value is in `demux_samples.tsv`, `index_mismatches`). So one
+close pair no longer forces the whole sheet to 0: on the 8 bp EO pools, 12 tags keep 1
+mismatch and the 12 with a neighbour 2 edits away get 0. Identical indexes are refused.
 
 ## Example
 
@@ -389,6 +394,21 @@ i5-only CRISPR screen on one run):
    insertions and deletions. Adapters are treated as landmarks, not evidence: if one required
    5' constant is damaged beyond recognition, the indexes are placed from the other (which
    must then match more closely). The structure with the fewest edits wins.
+
+   **Reads starting inside the first constant.** SBX reads often begin a few bases into the
+   runway. When the 5' side has a single required constant (runway-anchored designs such as
+   the EO and PhiX amplicon pools), its longest suffix of at least 5 bases is looked for at
+   the very start of the read (one edit per 6 bases); the index after it then decides
+   (`clipped_start` in `demux_samples.tsv`). PhiX ladders: +3.4 to +3.6% of reads assigned,
+   spread across amplicons as before.
+
+   **Reads with no 5' side** (they start inside the insert): the 3' adapter is searched for
+   anywhere in the read and the index after it (i7) assigns the read, provided that index
+   names one sample on its own (`rescue_3p`; `five_prime_missing` in `demux_samples.tsv`).
+   The insert is written from the read start. 10x Flex R4: +13.1% of reads, split between
+   the GEX and guide libraries like the rest.
+
+   Both are weak placements: on a dense slot they need an exact index.
 2. **Indexes.** The index slots between constants are compared with every sample's indexes,
    by edit distance, within `index_mismatches`. Every index's edit neighbours are
    precomputed, so a read costs the same few lookups whether the sheet has 10 samples or
@@ -414,9 +434,12 @@ i5-only CRISPR screen on one run):
 4. **Full or partial, and trimming.** The 3' adapter is searched along the insert (or a
    prefix of it at the very end of the read). Found: the read is *full*, trimmed to the
    insert. Not found: *partial*, kept to the end of the read.
-5. **Why not assigned.** Every Undetermined read gets a reason (`undetermined.tsv`):
-   no structure, ambiguous structure, index missing, no index match, index conflict, or two
-   samples matching equally well.
+5. **Why not assigned.** Every Undetermined read gets a reason (`undetermined.tsv`).
+   No 5' side found is split by what the read looks like: `ends_in_5p_adapter` (the first
+   5' constant is there but the read ends before the insert), `starts_in_insert` (a 3'
+   adapter but no sample from the index after it), `low_complexity` (homopolymer of 15+,
+   one base 60%+, or A+T / C+G 90%+), else `no_structure`. Then ambiguous structure, index
+   missing, no index match, index conflict, or two samples matching equally well.
 
 ## Performance and validation
 

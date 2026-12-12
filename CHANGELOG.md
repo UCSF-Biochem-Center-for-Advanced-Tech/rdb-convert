@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.3.7 (2026-12-12)
+
+Lessons from rerunning all nine SBX runs with 0.3.5. Compared with 0.3.5 on 2M reads from
+each run (8 RDBs x 250k), same configs: reads assigned +3.4 to +3.6 (PhiX ladders), +2.4 (R3),
++13.1 (R4 10x Flex), +0.9 (8 bp EO pools), +0.2 (12 bp EO pool2); full reads up in every run.
+Absent-control barcodes (EO pool2) gained no reads.
+
+### Added
+- Reads starting inside the first 5' constant (SBX reads often begin a few bases into the
+  runway): its longest suffix (5+ bases, one edit per 6) is accepted at the read start, when
+  it is the only required 5' constant. `clipped_start` per sample.
+- `rescue_3p` (`[run]` and per structure, default `true`): reads with no 5' side are placed
+  from the 3' adapter and assigned by the index after it, when that index names one sample.
+  `five_prime_missing` per sample.
+- Finer reasons for reads with no 5' side: `ends_in_5p_adapter`, `starts_in_insert`,
+  `low_complexity` (and `no_structure` for the rest).
+- `index_mismatches` per sample in `demux_samples.tsv`.
+
+### Changed
+- Indexes too similar for the allowed edits lower those samples' mismatches to
+  floor((d - 1) / 2) (with a note) instead of refusing the sheet. The 8 bp EO pools can now
+  use `index_mismatches = 1`: with a wider lead (`[lead:0-40]`) and 3 edits on the tail
+  constant, assigned reads rise from 20.5 to 27.8% (10-27), 19.3 to 26.1% (11-04), 21.7 to
+  29.4% (11-09).
+- The dense-slot rule (0.3.6) applies only to samples with two indexes: on single-index
+  sheets every call rests on one index by design. Without this 12.5% of EO pool2 12-09
+  reads (1-2 mismatches, barcodes 5+ apart, slot chance 6.7%) went to `index_missing`.
+  Clipped and rescued reads need an exact index on a dense slot.
+
+### Cost
+- About 20% more CPU on runs with many reads lacking a 5' side (R4: 86 -> 103 CPU-s per
+  16M reads vs 0.3.6), from searching their 3' end.
+
 ## 0.3.6 (2026-12-11)
 
 ### Added
