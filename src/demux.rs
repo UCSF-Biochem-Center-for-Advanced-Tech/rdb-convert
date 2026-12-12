@@ -789,6 +789,7 @@ impl Demuxer {
             let has = |k: usize| s.index[k].is_some();
             let seen = |k: usize| dist[k].is_some();
             let firm = |k: usize| dist[k].is_some_and(|x| strong(k, x));
+            let dual = has(0) && has(1);
             let unique = |missing: &mut bool| {
                 // Indexes that match this sample decide; one that matches no sample at all
                 // (sequencing errors) is ignored; one that matches another sample is a
@@ -802,8 +803,11 @@ impl Demuxer {
                 let all_good = (0..2).all(|k| !has(k) || ok(k));
                 let alone = good.iter().any(|&k| s.alone_on[k]);
                 let vetoed = (0..2).any(|k| has(k) && seen(k) && !ok(k) && other(k));
-                // A call resting on one index needs it exact on a dense slot.
-                let firm_enough = good.len() >= 2 || good.iter().all(|&k| firm(k));
+                // A call resting on one of two indexes needs it exact on a dense slot (the
+                // other index failing is a hint the read is junk). A sample with a single
+                // index rests on it by design: its mismatches stand.
+                let firm_enough =
+                    !dual || good.len() >= 2 || good.iter().all(|&k| firm(k));
                 let pass = !good.is_empty() && !vetoed && (all_good || alone) && firm_enough;
                 if !good.is_empty() && !pass && !vetoed {
                     *missing = true;
@@ -831,8 +835,9 @@ impl Demuxer {
                     let all_seen = (0..2).all(|k| !has(k) || seen(k));
                     let alone = (0..2).any(|k| has(k) && seen(k) && s.alone_on[k]);
                     let n_seen = (0..2).filter(|&k| has(k) && seen(k)).count();
-                    let firm_enough =
-                        n_seen >= 2 || (0..2).all(|k| !(has(k) && seen(k)) || firm(k));
+                    let firm_enough = !dual
+                        || n_seen >= 2
+                        || (0..2).all(|k| !(has(k) && seen(k)) || firm(k));
                     let pass = any_seen && seen_ok && (all_seen || alone) && firm_enough;
                     if any_seen && seen_ok && !pass {
                         missing = true;
