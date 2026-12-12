@@ -750,6 +750,7 @@ impl Demuxer {
         rev: bool,
         read: &[u8],
         idx: &[Option<Range<usize>>; 2],
+        weak: bool,
     ) -> (Reason, Option<usize>, u32, [bool; 2]) {
         let d = &self.design;
         let widen = |r: &Range<usize>| {
@@ -806,8 +807,13 @@ impl Demuxer {
                 // A call resting on one of two indexes needs it exact on a dense slot (the
                 // other index failing is a hint the read is junk). A sample with a single
                 // index rests on it by design: its mismatches stand.
-                let firm_enough =
-                    !dual || good.len() >= 2 || good.iter().all(|&k| firm(k));
+                // A weakly placed index (clipped first constant, no 5' side) needs every index
+                // it rests on exact on a dense slot.
+                let firm_enough = if weak {
+                    good.iter().all(|&k| firm(k))
+                } else {
+                    !dual || good.len() >= 2 || good.iter().all(|&k| firm(k))
+                };
                 let pass = !good.is_empty() && !vetoed && (all_good || alone) && firm_enough;
                 if !good.is_empty() && !pass && !vetoed {
                     *missing = true;
@@ -835,9 +841,12 @@ impl Demuxer {
                     let all_seen = (0..2).all(|k| !has(k) || seen(k));
                     let alone = (0..2).any(|k| has(k) && seen(k) && s.alone_on[k]);
                     let n_seen = (0..2).filter(|&k| has(k) && seen(k)).count();
-                    let firm_enough = !dual
-                        || n_seen >= 2
-                        || (0..2).all(|k| !(has(k) && seen(k)) || firm(k));
+                    let all_firm = (0..2).all(|k| !(has(k) && seen(k)) || firm(k));
+                    let firm_enough = if weak {
+                        all_firm
+                    } else {
+                        !dual || n_seen >= 2 || all_firm
+                    };
                     let pass = any_seen && seen_ok && (all_seen || alone) && firm_enough;
                     if any_seen && seen_ok && !pass {
                         missing = true;
@@ -929,7 +938,7 @@ impl Demuxer {
                     five.idx[0].clone().or(three.idx[0].clone()),
                     five.idx[1].clone().or(three.idx[1].clone()),
                 ];
-                let (reason, sample, dist, used) = self.assign(st, rev, read, &idx);
+                let (reason, sample, dist, used) = self.assign(st, rev, read, &idx, five.clipped);
                 Call {
                     reason,
                     structure: Some(st),
@@ -1001,7 +1010,7 @@ impl Demuxer {
                 if idx.iter().all(|x| x.is_none()) {
                     continue;
                 }
-                let (reason, sample, dist, used) = self.assign(st, rev, read, &idx);
+                let (reason, sample, dist, used) = self.assign(st, rev, read, &idx, true);
                 if reason == Reason::Assigned {
                     calls.push(Call {
                         reason,
@@ -1722,5 +1731,48 @@ samples = [
             mixed.push(format!("CAACAA{P5}AACGATAACA{R1}{INSERT}").into_bytes());
         }
         assert!(Demuxer::with_auto_orientation(d, &mixed).is_err());
+    }
+
+    fn eo_design() -> Design {
+        let text = "[run]\n[constants]\nEO_runway = \"CAACAAGAGTCTTTT\"\nEnd = \"GCGATAAAACTC\"\n\
+            [structures.EO]\ntemplate = \"[lead:0-10] {EO_runway} [i5:12] [ins] {End}?\"\n\
+            [projects.P]\nstructure = \"EO\"\nindex_mismatches = 2\nsamples = [\n\
+            { id = \"a\", i5 = \"AGCCTTCAATAG\" },\n{ id = \"b\", i5 = \"GGATGTTACTCC\" },\n]\n";
+        Design::parse(text, Path::new("eo.toml")).unwrap()
+    }
+
+    #[test]
+    fn read_starting_inside_the_first_constant() {
+        let dm = Demuxer::new(eo_design());
+        // Whole runway: not clipped.
+        let read = format!("CAACAAGAGTCTTTTAGCCTTCAATAG{INSERT}GCGATAAAACTC");
+        let c = dm.classify(read.as_bytes());
+        assert_eq!(c.reason, Reason::Assigned);
+        assert!(!c.clipped && c.full);
+        // The read starts 8 bases into the runway (7 left).
+        let read = format!("AGTCTTTTGGATGTTACTCC{INSERT}GCGATA");
+        let c = dm.classify(read.as_bytes());
+        assert_eq!(c.reason, Reason::Assigned);
+        assert!(c.clipped && c.full);
+        assert_eq!(dm.design.samples[c.sample.unwrap()].id, "b");
+        assert_eq!(&read[c.insert.clone()], INSERT);
+        // Under MIN_CLIP bases of runway left: no structure.
+        let read = format!("TTTTGGATGTTACTCC{INSERT}");
+        assert_ne!(dm.classify(read.as_bytes()).reason, Reason::Assigned);
+    }
+
+    #[test]
+    fn read_without_a_five_prime_side_is_assigned_by_i7() {
+        let dm = Demuxer::new(r3_with(|t| t));
+        let read = format!("{INSERT}{SRNA}GTCACGGGTG{P7RC}");
+        let c = dm.classify(read.as_bytes());
+        assert_eq!(c.reason, Reason::Assigned);
+        assert!(c.five_missing && c.full && !c.reverse);
+        assert_eq!(dm.design.samples[c.sample.unwrap()].id, "ABLG01_GEX");
+        assert_eq!(&read[c.insert.clone()], INSERT);
+        assert_eq!(c.used, [false, true]);
+        // The adapter without a readable i7 (read ends): not assigned.
+        let read = format!("{INSERT}{SRNA}GTCA");
+        assert_eq!(dm.classify(read.as_bytes()).reason, Reason::StartsInInsert);
     }
 }
