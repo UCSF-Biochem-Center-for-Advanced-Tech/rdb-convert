@@ -151,6 +151,9 @@ fn main() -> Result<()> {
         None => None,
     };
     if let Some(dm) = &demuxer {
+        for n in &dm.design.notes {
+            eprintln!("note: {n}");
+        }
         print_index_chance(dm);
     }
     if cli.check {

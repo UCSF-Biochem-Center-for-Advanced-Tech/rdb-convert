@@ -1377,7 +1377,7 @@ pub fn write_demux_reports(
          i7_in_read\treads\tpct_of_run\tfull\tpartial\tpct_full\twritten\twritten_bases\t\
          too_short\tpartial_not_written\tperfect_index\tone_mismatch\ttwo_plus_mismatch\t\
          by_all_indexes\tby_i5_only\tby_i7_only\tadapter_3p_expected\tadapter_3p_other\t\
-         mean_insert_length\treverse_strand"
+         mean_insert_length\treverse_strand\tindex_mismatches\tclipped_start\tfive_prime_missing"
     )?;
     for (s, x) in d.samples.iter().zip(&st.samples) {
         let opt = |o: &Option<String>| o.clone().unwrap_or_default();
@@ -1388,7 +1388,7 @@ pub fn write_demux_reports(
         };
         writeln!(
             f,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.1}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.1}\t{}\t{}\t{}\t{}",
             d.projects[s.project].name,
             s.id,
             s.name,
@@ -1416,7 +1416,10 @@ pub fn write_demux_reports(
             x.adapter_expected,
             x.adapter_other,
             pct(x.insert_bases, x.reads),
-            x.reverse
+            x.reverse,
+            s.mismatches,
+            x.clipped,
+            x.five_missing
         )?;
     }
     f.flush()?;

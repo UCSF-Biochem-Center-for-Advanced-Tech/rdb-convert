@@ -61,6 +61,9 @@ const INDEX_WIDEN: usize = 2;
 pub enum Reason {
     Assigned,
     NoStructure,
+    EndsIn5p,
+    StartsInInsert,
+    LowComplexity,
     AmbiguousStructure,
     IndexMissing,
     NoIndexMatch,
@@ -68,9 +71,12 @@ pub enum Reason {
     IndexAmbiguous,
 }
 
-pub const REASONS: [Reason; 7] = [
+pub const REASONS: [Reason; 10] = [
     Reason::Assigned,
     Reason::NoStructure,
+    Reason::EndsIn5p,
+    Reason::StartsInInsert,
+    Reason::LowComplexity,
     Reason::AmbiguousStructure,
     Reason::IndexMissing,
     Reason::NoIndexMatch,
@@ -83,6 +89,9 @@ impl Reason {
         match self {
             Reason::Assigned => "assigned",
             Reason::NoStructure => "no_structure",
+            Reason::EndsIn5p => "ends_in_5p_adapter",
+            Reason::StartsInInsert => "starts_in_insert",
+            Reason::LowComplexity => "low_complexity",
             Reason::AmbiguousStructure => "ambiguous_structure",
             Reason::IndexMissing => "index_missing",
             Reason::NoIndexMatch => "no_index_match",
@@ -93,7 +102,12 @@ impl Reason {
     pub fn describe(self) -> &'static str {
         match self {
             Reason::Assigned => "assigned to a sample",
-            Reason::NoStructure => "no read structure's 5' constants found",
+            Reason::NoStructure => "no read structure found at either end",
+            Reason::EndsIn5p => "the read ends inside the 5' adapters (no insert)",
+            Reason::StartsInInsert => {
+                "no 5' side; a 3' adapter was found, but no sample from the index after it"
+            }
+            Reason::LowComplexity => "no structure; low complexity (homopolymer or 2-base)",
             Reason::AmbiguousStructure => "two structures fit equally well",
             Reason::IndexMissing => "a required index was not read (read too short)",
             Reason::NoIndexMatch => "indexes match no sample",
@@ -114,6 +128,8 @@ struct Five {
     last_alt: Option<u8>,
     /// A required 5' constant was not found; the indexes were placed from its neighbour.
     one_landmark: bool,
+    /// The read starts inside the first 5' constant.
+    clipped: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -123,6 +139,8 @@ struct Three {
     idx: [Option<Range<usize>>; 2],
     /// Which 3' adapter alternative was seen.
     alt: Option<u8>,
+    /// Only a prefix of the 3' adapter, at the very end of the read.
+    tail_only: bool,
 }
 
 /// What happened to one read.
@@ -145,6 +163,11 @@ pub struct Call {
     pub reverse: bool,
     /// One required 5' constant was not found; the indexes were placed from the other.
     pub one_landmark: bool,
+    /// The read starts inside the first 5' constant (its suffix was found at the read start).
+    pub clipped: bool,
+    /// No 5' side at all: the read starts inside the insert, and was placed from its 3'
+    /// adapter and assigned by the index after it (`rescue_3p`).
+    pub five_missing: bool,
 }
 
 fn find_alts(
@@ -174,6 +197,23 @@ fn find_alts(
     best
 }
 
+/// The longest suffix of one of `alts` at the start of `read`: (end, edits, alternative).
+fn clip_alts(alts: &[crate::template::Constant], read: &[u8]) -> Option<(usize, u32, u8)> {
+    let mut best: Option<(usize, usize, u32, u8)> = None; // (suffix len, end, edits, alt)
+    for (i, a) in alts.iter().enumerate() {
+        for (p, k) in &a.clips {
+            if best.is_some_and(|b| b.0 >= p.len()) {
+                break;
+            }
+            if let Some((end, d)) = p.prefix_match(read, *k) {
+                best = Some((p.len(), end, d, i as u8));
+                break;
+            }
+        }
+    }
+    best.map(|(_, end, d, alt)| (end, d, alt))
+}
+
 fn alt_len(alts: &[crate::template::Constant]) -> usize {
     alts[0].pattern.len()
 }
@@ -187,7 +227,7 @@ fn alt_k(alts: &[crate::template::Constant]) -> usize {
 /// reads often damage one beyond recognition. An index next to the missing constant is placed
 /// from the constant on its other side; the sample sheet then decides whether it is real.
 fn parse_five(t: &Template, read: &[u8]) -> Option<Five> {
-    if let Some(f) = parse_five_skipping(t, read, None) {
+    if let Some(f) = parse_five_skipping(t, read, None, false) {
         return Some(f);
     }
     let required = t.five.iter().enumerate().filter(|(_, e)| {
@@ -201,17 +241,25 @@ fn parse_five(t: &Template, read: &[u8]) -> Option<Five> {
     });
     let mut best: Option<Five> = None;
     for (i, _) in required {
-        if let Some(f) = parse_five_skipping(t, read, Some(i))
+        if let Some(f) = parse_five_skipping(t, read, Some(i), false)
             && best.as_ref().is_none_or(|b| f.edits < b.edits)
         {
             best = Some(f);
         }
     }
-    best
+    // Last, a read starting inside the first constant (after the one-landmark parses: with
+    // a second constant, a damaged first one is better placed from it).
+    best.or_else(|| parse_five_skipping(t, read, None, true))
 }
 
 /// `skip`: position in `t.five` of a required constant to treat as missing.
-fn parse_five_skipping(t: &Template, read: &[u8], skip: Option<usize>) -> Option<Five> {
+/// `clip`: the first constant may be cut short at the read start.
+fn parse_five_skipping(
+    t: &Template,
+    read: &[u8],
+    skip: Option<usize>,
+    clip: bool,
+) -> Option<Five> {
     let (lead_min, lead_max) = t.lead().unwrap_or((0, 0));
     let mut f = Five::default();
     let mut cur = 0usize;
@@ -259,8 +307,24 @@ fn parse_five_skipping(t: &Template, read: &[u8], skip: Option<usize>) -> Option
                 };
                 // With a constant missing, the ones left must match confidently (two thirds of
                 // the usual allowance): a lone landmark found by chance would misplace the index.
-                let hit = find_alts(alts, read, lo, hi)
+                let mut hit = find_alts(alts, read, lo, hi)
                     .filter(|(h, _)| skip.is_none() || h.edits as usize * 3 <= k * 2);
+                if hit.is_none() && first && clip {
+                    // The read may start inside the first constant: its longest suffix found
+                    // at the read start (one edit more than its own, so a whole constant
+                    // elsewhere wins).
+                    hit = clip_alts(alts, read).map(|(end, d, alt)| {
+                        f.clipped = true;
+                        (
+                            crate::align::Hit {
+                                start: 0,
+                                end,
+                                edits: d + 1,
+                            },
+                            alt,
+                        )
+                    });
+                }
                 match hit {
                     Some((h, alt)) => {
                         if let Some((s, n)) = pending.take() {
@@ -361,6 +425,7 @@ fn parse_three(t: &Template, read: &[u8], start: usize, min_overlap: usize) -> T
         place(&mut th, len - k);
         th.full = true;
         th.alt = Some(alt);
+        th.tail_only = true;
         return th;
     }
     // 3. A later constant (adapter damaged beyond recognition): work back from it.
@@ -838,10 +903,12 @@ impl Demuxer {
             alt: None,
             reverse: false,
             one_landmark: false,
+            clipped: false,
+            five_missing: false,
         };
         let cands = self.locate(read);
         if cands.is_empty() {
-            return none;
+            return self.no_five(read, none);
         }
         let mut calls: Vec<Call> = cands
             .into_iter()
@@ -872,6 +939,8 @@ impl Demuxer {
                     alt: if rev { five.last_alt } else { three.alt },
                     reverse: rev,
                     one_landmark: five.one_landmark,
+                    clipped: five.clipped,
+                    five_missing: false,
                 }
             })
             .collect();
@@ -888,6 +957,108 @@ impl Demuxer {
             reason: Reason::AmbiguousStructure,
             ..none
         }
+    }
+
+    /// A read with no 5' side. It may start inside the insert: then the 3' adapter places the
+    /// index after it, which assigns the read (`rescue_3p`) when it names one sample.
+    /// Otherwise say why nothing was found.
+    fn no_five(&self, read: &[u8], none: Call) -> Call {
+        let d = &self.design;
+        let mut three_seen = false;
+        let mut calls: Vec<Call> = Vec::new();
+        for (st, s) in d.structures.iter().enumerate() {
+            let fwd = std::iter::once((false, &s.template));
+            for (rev, t) in fwd.chain(s.reverse.as_ref().map(|r| (true, r))) {
+                if t.three.is_empty() {
+                    continue;
+                }
+                let th = parse_three(t, read, 0, s.min_adapter_overlap);
+                if !th.full || th.tail_only {
+                    continue; // no 3' adapter (or only a prefix of it at the very end)
+                }
+                three_seen = true;
+                if !s.rescue_3p || !t.has_three_index() {
+                    continue;
+                }
+                // Only an index read in full can assign.
+                let lens: Vec<(usize, usize)> = t
+                    .three
+                    .iter()
+                    .filter_map(|e| match e {
+                        Element::Index { slot, len } => Some((slot_ix(*slot), *len)),
+                        _ => None,
+                    })
+                    .collect();
+                let mut idx: [Option<Range<usize>>; 2] = [None, None];
+                for (k, n) in lens {
+                    idx[k] = th.idx[k].clone().filter(|r| r.len() == n && r.end <= read.len());
+                }
+                if idx.iter().all(|x| x.is_none()) {
+                    continue;
+                }
+                let (reason, sample, dist, used) = self.assign(st, rev, read, &idx);
+                if reason == Reason::Assigned {
+                    calls.push(Call {
+                        reason,
+                        structure: Some(st),
+                        sample,
+                        full: true,
+                        insert: 0..th.insert_end,
+                        lead: 0,
+                        idx,
+                        dist,
+                        used,
+                        alt: if rev { None } else { th.alt },
+                        reverse: rev,
+                        one_landmark: false,
+                        clipped: false,
+                        five_missing: true,
+                    });
+                }
+            }
+        }
+        if calls.len() == 1 {
+            return calls.pop().unwrap();
+        }
+        let reason = if calls.len() > 1 {
+            Reason::AmbiguousStructure
+        } else if self.ends_in_five(read) {
+            Reason::EndsIn5p
+        } else if three_seen {
+            Reason::StartsInInsert
+        } else if low_complexity(read) {
+            Reason::LowComplexity
+        } else {
+            Reason::NoStructure
+        };
+        Call { reason, ..none }
+    }
+
+    /// Some structure's first 5' constant is at the read start, and the read ends before
+    /// the rest of the 5' side could.
+    fn ends_in_five(&self, read: &[u8]) -> bool {
+        self.design.structures.iter().any(|s| {
+            let t = &s.template;
+            let (_, lead_max) = t.lead().unwrap_or((0, 0));
+            let mut els = t.five.iter().filter(|e| !matches!(e, Element::Lead { .. }));
+            let Some(Element::Fixed { alts, .. }) = els.next() else {
+                return false;
+            };
+            let rest: usize = els
+                .map(|e| match e {
+                    Element::Fixed { alts, .. } => {
+                        alts.iter().map(|a| a.pattern.len()).min().unwrap_or(0)
+                    }
+                    Element::Index { len, .. } => *len,
+                    _ => 0,
+                })
+                .sum();
+            let (m, k) = (alt_len(alts), alt_k(alts));
+            let end = find_alts(alts, read, 0, lead_max + m + k + SLACK)
+                .map(|(h, _)| h.end)
+                .or_else(|| clip_alts(alts, read).map(|c| c.0));
+            end.is_some_and(|e| read.len() < e + rest + MIN_INSERT)
+        })
     }
 
     /// For each auto-orientation (project, slot), count reads in which some sample of the
@@ -989,6 +1160,36 @@ pub struct Bin {
     pub partial: bool,
 }
 
+/// Bases of insert below which a read with its 5' adapters is said to end in them.
+const MIN_INSERT: usize = 10;
+
+/// Homopolymer of 15+, one base 60%+ of the read, or two bases (A+T, C+G) 90%+.
+fn low_complexity(read: &[u8]) -> bool {
+    if read.is_empty() {
+        return true;
+    }
+    let mut n = [0usize; 5];
+    let (mut run, mut longest, mut prev) = (0usize, 0usize, 0u8);
+    for &b in read {
+        let b = b.to_ascii_uppercase();
+        n[match b {
+            b'A' => 0,
+            b'C' => 1,
+            b'G' => 2,
+            b'T' => 3,
+            _ => 4,
+        }] += 1;
+        run = if b == prev { run + 1 } else { 1 };
+        prev = b;
+        longest = longest.max(run);
+    }
+    let len = read.len();
+    longest >= 15
+        || n[..4].iter().any(|&x| x * 10 >= len * 6)
+        || (n[0] + n[3]) * 10 >= len * 9
+        || (n[1] + n[2]) * 10 >= len * 9
+}
+
 /// Longest lead length tracked separately in the histogram (longer ones share the last bin).
 pub const LEAD_BINS: usize = 16;
 
@@ -1013,6 +1214,10 @@ pub struct SampleStats {
     pub insert_bases: u64,
     /// Reads that matched the reversed template.
     pub reverse: u64,
+    /// Reads that start inside the first 5' constant.
+    pub clipped: u64,
+    /// Reads with no 5' side, assigned by the index after the 3' adapter.
+    pub five_missing: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1091,6 +1296,8 @@ impl DemuxStats {
             a.adapter_other += b.adapter_other;
             a.insert_bases += b.insert_bases;
             a.reverse += b.reverse;
+            a.clipped += b.clipped;
+            a.five_missing += b.five_missing;
         }
         for (a, b) in self.structures.iter_mut().zip(&o.structures) {
             a.reads += b.reads;
@@ -1180,6 +1387,8 @@ impl DemuxStats {
             }
             s.insert_bases += c.insert.len() as u64;
             s.reverse += c.reverse as u64;
+            s.clipped += c.clipped as u64;
+            s.five_missing += c.five_missing as u64;
         }
     }
 }
@@ -1444,9 +1653,22 @@ samples = [
             &head[..10],
             &junk[..SRNA.len()]
         );
+        // Both gone: the 3' side (Read 1 primer, i5, P5 read backwards) still assigns it.
+        let c = both.classify(damaged.as_bytes());
+        assert_eq!(c.reason, Reason::Assigned);
+        assert!(c.five_missing && c.reverse && c.full);
+        assert_eq!(both.design.samples[c.sample.unwrap()].id, "ABLG01_GEX");
+        assert!(damaged[c.insert.clone()].ends_with(rc(INSERT).as_str()));
+        // ... unless rescue_3p is off: then the read starts in the insert, as far as can tell.
+        let off = Demuxer::new(r3_with(|t| {
+            t.replace(
+                "[structures.TenX_Flex]\n",
+                "[structures.TenX_Flex]\nstrands = \"both\"\nrescue_3p = false\n",
+            )
+        }));
         assert_eq!(
-            both.classify(damaged.as_bytes()).reason,
-            Reason::NoStructure
+            off.classify(damaged.as_bytes()).reason,
+            Reason::StartsInInsert
         );
         // Intact reads still use both landmarks.
         let c = both.classify(format!("CAACAA{read}").as_bytes());

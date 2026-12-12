@@ -46,6 +46,29 @@ pub struct Constant {
     pub max_edits: u32,
     /// Edits given in the template (`{NAME~K}`), kept when the template is reversed.
     pub fixed_k: Option<u32>,
+    /// First 5' constant only: its suffixes, longest first, with the edits each may carry
+    /// (one per 6 bases), for reads that start inside it (see [`MIN_CLIP`]).
+    pub clips: Vec<(Pattern, u32)>,
+}
+
+/// Shortest suffix of the first 5' constant accepted at the very start of a read. SBX reads
+/// often begin a few bases into the runway or adapter; the index after it still decides.
+pub const MIN_CLIP: usize = 5;
+
+impl Constant {
+    fn make_clips(&mut self) {
+        let m = self.pattern.len();
+        let seq = self.pattern.seq.clone();
+        self.clips = (MIN_CLIP..m)
+            .rev()
+            .map(|l| {
+                // One edit per 6 bases (a random read start rarely matches that well), never
+                // more than the whole constant may carry.
+                let k = ((l / 6) as u32).min(self.max_edits);
+                (Pattern::new(&seq[m - l..]), k)
+            })
+            .collect();
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -168,13 +191,14 @@ impl Template {
             }
         }
         ensure!(seen_insert, "template has no [ins]");
-        let t = Template {
+        let mut t = Template {
             text: text.to_string(),
             five,
             three,
             rates,
         };
         t.check()?;
+        t.prepare_clips();
         Ok(t)
     }
 
@@ -197,6 +221,7 @@ impl Template {
                                 }),
                                 pattern: Pattern::new(&seq),
                                 fixed_k: a.fixed_k,
+                                clips: Vec::new(),
                             }
                         })
                         .collect(),
@@ -230,7 +255,7 @@ impl Template {
         let mut words: Vec<String> = five.iter().map(render).collect();
         words.push("[ins]".into());
         words.extend(three.iter().map(render));
-        let t = Template {
+        let mut t = Template {
             text: words.join(" "),
             five,
             three,
@@ -238,7 +263,24 @@ impl Template {
         };
         t.check()
             .with_context(|| format!("reversed template {}", t.text))?;
+        t.prepare_clips();
         Ok(t)
+    }
+
+    /// Prepare the first 5' constant for reads that start inside it.
+    fn prepare_clips(&mut self) {
+        if let Some(Element::Fixed { alts, .. }) = self
+            .five
+            .iter_mut()
+            .find(|e| !matches!(e, Element::Lead { .. }))
+        {
+            alts.iter_mut().for_each(Constant::make_clips);
+        }
+    }
+
+    /// Does the template carry an index after the insert (read even when the 5' end is lost)?
+    pub fn has_three_index(&self) -> bool {
+        self.three.iter().any(|e| matches!(e, Element::Index { .. }))
     }
 
     /// Rules the matcher relies on.
@@ -347,6 +389,7 @@ fn parse_constant(tok: &str, constants: &IndexMap<String, String>, rate: f64) ->
         pattern: Pattern::new(seq.as_bytes()),
         max_edits: k.unwrap_or_else(|| (seq.len() as f64 * rate).round() as u32),
         fixed_k: k,
+        clips: Vec::new(),
     })
 }
 

@@ -113,6 +113,14 @@ struct RunSection {
     /// allowance are "dense": a call resting on one index there needs it exact.
     #[serde(default = "chance_default")]
     max_index_chance: f64,
+    /// Reads with no 5' side (starting inside the insert): assign them by an index after the
+    /// 3' adapter. Default for every structure; a structure's own `rescue_3p` wins.
+    #[serde(default = "yes")]
+    rescue_3p: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn chance_default() -> f64 {
@@ -144,6 +152,8 @@ struct StructureSection {
     reverse_reads: ReverseReads,
     /// Trim reads of this structure (overrides `[run] trim` and the built-in default).
     trim: Option<bool>,
+    /// Assign reads without a 5' side by the index after the 3' adapter (overrides `[run]`).
+    rescue_3p: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -184,6 +194,8 @@ pub struct Structure {
     pub min_adapter_overlap: usize,
     /// `trim` set for the structure, or its built-in default (10x structures: false).
     pub trim: Option<bool>,
+    /// Assign reads without a 5' side by an index after the 3' adapter.
+    pub rescue_3p: bool,
     /// Samples (indexes into `Design::samples`) using this structure.
     pub samples: Vec<usize>,
 }
@@ -253,6 +265,8 @@ pub struct Design {
     /// Some orientation is still auto: indexes of those slots are placeholders (as written)
     /// until [`Design::resolve_orientation`].
     pub unresolved: bool,
+    /// Adjustments made while loading (e.g. index mismatches lowered), to report.
+    pub notes: Vec<String>,
 }
 
 fn safe_name(s: &str) -> bool {
@@ -346,6 +360,7 @@ impl Design {
             strands: Strands::default(),
             reverse_reads: ReverseReads::default(),
             trim: None,
+            rescue_3p: None,
         };
         for (pname, p) in &f.projects {
             let s = match f.structures.get(&p.structure) {
@@ -441,6 +456,7 @@ impl Design {
                 } else {
                     None
                 }),
+                rescue_3p: s.rescue_3p.unwrap_or(f.run.rescue_3p),
                 samples: Vec::new(),
             });
         }
@@ -618,29 +634,63 @@ impl Design {
 
         // Collisions within a structure, and which slots identify a sample on their own
         // (checked once auto orientations are known: placeholders could collide or hide one).
+        // Two samples too close to tell apart with their mismatches both drop to
+        // floor((d - 1) / 2), d the larger distance over the slots they have: an index close to
+        // a neighbour gets fewer mismatches instead of the whole sheet being refused.
+        let mut notes = Vec::new();
         for st in structures.iter().filter(|_| !unresolved) {
+            let dist = |sa: &Sample, sb: &Sample, k: usize, cap: u32| match (&sa.index[k], &sb.index[k]) {
+                (Some(x), Some(y)) => Some(edit_distance(x, y, cap)),
+                _ => None,
+            };
+            loop {
+                let mut changed = false;
+                for (n, &a) in st.samples.iter().enumerate() {
+                    for &b in &st.samples[n + 1..] {
+                        let (sa, sb) = (&samples[a], &samples[b]);
+                        let cap = sa.mismatches + sb.mismatches;
+                        let used: Vec<usize> = (0..2).filter(|&k| sa.index[k].is_some()).collect();
+                        let ds: Vec<Option<u32>> = used.iter().map(|&k| dist(sa, sb, k, cap)).collect();
+                        if !ds.iter().all(|d| d.is_some_and(|d| d <= cap)) {
+                            continue;
+                        }
+                        let far = ds.iter().flatten().copied().max().unwrap_or(0);
+                        ensure!(
+                            far > 0,
+                            "samples {} and {} (structure {}) have the same indexes",
+                            sa.id,
+                            sb.id,
+                            st.name
+                        );
+                        let m = (far - 1) / 2;
+                        for x in [a, b] {
+                            if samples[x].mismatches > m {
+                                samples[x].mismatches = m;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            for &a in &st.samples {
+                let p = &projects[samples[a].project];
+                if samples[a].mismatches < p.mismatches {
+                    notes.push(format!(
+                        "sample {} ({}): index_mismatches {} -> {}: an index of another sample \
+                         is too close",
+                        samples[a].id, p.name, p.mismatches, samples[a].mismatches
+                    ));
+                }
+            }
             for (n, &a) in st.samples.iter().enumerate() {
                 for &b in &st.samples[n + 1..] {
                     let (sa, sb) = (&samples[a], &samples[b]);
                     let cap = sa.mismatches + sb.mismatches;
-                    let close: Vec<bool> = (0..2)
-                        .map(|k| match (&sa.index[k], &sb.index[k]) {
-                            (Some(x), Some(y)) => edit_distance(x, y, cap) <= cap,
-                            _ => false,
-                        })
-                        .collect();
-                    let used: Vec<usize> = (0..2).filter(|&k| sa.index[k].is_some()).collect();
-                    ensure!(
-                        !used.iter().all(|&k| close[k]),
-                        "samples {} and {} (structure {}) have indexes too similar to tell \
-                         apart with {} + {} mismatches allowed",
-                        sa.id,
-                        sb.id,
-                        st.name,
-                        sa.mismatches,
-                        sb.mismatches
-                    );
-                    for (k, &c) in close.iter().enumerate() {
+                    let close = [0, 1].map(|k| dist(sa, sb, k, cap).is_some_and(|d| d <= cap));
+                    for (k, c) in close.into_iter().enumerate() {
                         if c {
                             samples[a].alone_on[k] = false;
                             samples[b].alone_on[k] = false;
@@ -663,6 +713,7 @@ impl Design {
             projects,
             samples,
             unresolved,
+            notes,
         })
     }
 }
@@ -744,7 +795,14 @@ mod tests {
         let close = with(
             "[projects.A]\nstructure = \"S\"\nsamples = [{ id = \"a\", i5 = \"ACGTACGT\" }, { id = \"b\", i5 = \"ACGTACGA\" }]",
         );
-        assert!(Design::parse(&close, p).is_err());
+        // Too close for 1 + 1 mismatches: both drop to 0 (one edit apart).
+        let d = Design::parse(&close, p).unwrap();
+        assert!(d.samples.iter().all(|s| s.mismatches == 0));
+        assert_eq!(d.notes.len(), 2);
+        let same = with(
+            "[projects.A]\nstructure = \"S\"\nsamples = [{ id = \"a\", i5 = \"ACGTACGT\" }, { id = \"b\", i5 = \"ACGTACGT\" }]",
+        );
+        assert!(Design::parse(&same, p).is_err());
         let space = with(
             "[projects.A]\nstructure = \"S\"\nsamples = [{ id = \"a b\", i5 = \"ACGTACGT\" }]",
         );
