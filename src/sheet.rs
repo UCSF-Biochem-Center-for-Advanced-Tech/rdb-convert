@@ -109,9 +109,7 @@ fn parse_sheet(text: &str, source: &str) -> Result<Parsed> {
         !rows.is_empty(),
         "{source}: no samples: expected a [BCLConvert_Data] or [Data] section with a header row"
     );
-    let get = |r: &IndexMap<String, String>, k: &str| {
-        r.get(k).filter(|v| !v.is_empty()).cloned()
-    };
+    let get = |r: &IndexMap<String, String>, k: &str| r.get(k).filter(|v| !v.is_empty()).cloned();
 
     // Projects and samples, rows for several lanes merged.
     let mut projects: IndexMap<String, Vec<Row>> = IndexMap::new();
@@ -251,7 +249,11 @@ pub fn sheets_to_toml(sheets: &[SheetInput], opts: &Options) -> Result<String> {
          #   rdb-convert --config THIS.toml --check\n\
          {{GUESS}}\n\
          # Index orientations are \"auto\" (decided from the reads at run time).\n",
-        sheets.iter().map(|s| s.source).collect::<Vec<_>>().join(", ")
+        sheets
+            .iter()
+            .map(|s| s.source)
+            .collect::<Vec<_>>()
+            .join(", ")
     ));
     for n in parsed.iter().flat_map(|ps| &ps.notes) {
         out.push_str(&format!("# {n}\n"));
@@ -333,7 +335,9 @@ pub fn sheets_to_toml(sheets: &[SheetInput], opts: &Options) -> Result<String> {
             q(structure)
         ));
         if mixed {
-            body.push_str("# WARNING: some samples lack an index the others have: split the project\n");
+            body.push_str(
+                "# WARNING: some samples lack an index the others have: split the project\n",
+            );
         }
         if l7.len() > 1 || l5.len() > 1 {
             body.push_str(&format!(
@@ -414,11 +418,17 @@ mod tests {
 
     #[test]
     fn tenx_guessed_from_read1_cycles() {
-        let v2 = V2.replace("[BCLConvert_Settings]", "[Reads]\nRead1Cycles,28\nRead2Cycles,90\n\n[BCLConvert_Settings]");
+        let v2 = V2.replace(
+            "[BCLConvert_Settings]",
+            "[Reads]\nRead1Cycles,28\nRead2Cycles,90\n\n[BCLConvert_Settings]",
+        );
         let t = sheet_to_toml(&v2, "SampleSheet.csv").unwrap();
         assert!(t.contains("structure = \"TenX_3p\"   # guessed (Read 1 = 28 cycles)"));
         assert!(t.contains("structure = \"TruSeq_single\""));
-        let v1 = V2.replace("[BCLConvert_Settings]", "[Reads]\n26\n90\n\n[BCLConvert_Settings]");
+        let v1 = V2.replace(
+            "[BCLConvert_Settings]",
+            "[Reads]\n26\n90\n\n[BCLConvert_Settings]",
+        );
         let t = sheet_to_toml(&v1, "SampleSheet.csv").unwrap();
         assert!(t.contains("structure = \"TenX_5p\""));
     }
@@ -434,7 +444,10 @@ mod tests {
         assert!(d.unresolved);
         assert_eq!(d.samples.len(), 4);
         assert_eq!(d.structures.len(), 2);
-        assert_eq!(d.structures[1].template.slots(), vec![(crate::template::Slot::I7, 8)]);
+        assert_eq!(
+            d.structures[1].template.slots(),
+            vec![(crate::template::Slot::I7, 8)]
+        );
     }
 
     #[test]
@@ -454,7 +467,9 @@ mod tests {
             structure: Some("TruSeq_dual".into()),
             ..Default::default()
         };
-        let e = sheet_to_toml_with(V2, "s.csv", &bad).unwrap_err().to_string();
+        let e = sheet_to_toml_with(V2, "s.csv", &bad)
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("does not load"), "{e}");
         let unknown = Options {
             structure: Some("Nope".into()),
@@ -470,9 +485,21 @@ mod tests {
         let nx = "[BCLConvert_Data]\nSample_ID,index,index2,Sample_Project\n\
                   d1,ACGTACGT,TTGGCCAA,DNA\n";
         let sheets = [
-            SheetInput { text: V2, source: "a.csv", structure: None },
-            SheetInput { text: small, source: "b.csv", structure: Some("TruSeq_smallRNA".into()) },
-            SheetInput { text: nx, source: "c.csv", structure: Some("Nextera_dual".into()) },
+            SheetInput {
+                text: V2,
+                source: "a.csv",
+                structure: None,
+            },
+            SheetInput {
+                text: small,
+                source: "b.csv",
+                structure: Some("TruSeq_smallRNA".into()),
+            },
+            SheetInput {
+                text: nx,
+                source: "c.csv",
+                structure: Some("Nextera_dual".into()),
+            },
         ];
         let o = Options {
             structure: Some("TruSeq_dual".into()),
@@ -491,7 +518,13 @@ mod tests {
         assert_eq!(st("miRNA"), "TruSeq_smallRNA");
         assert_eq!(st("DNA"), "Nextera_dual");
         // Same project in two sheets: refused.
-        let dup = [sheets[0].clone(), SheetInput { source: "d.csv", ..sheets[0].clone() }];
+        let dup = [
+            sheets[0].clone(),
+            SheetInput {
+                source: "d.csv",
+                ..sheets[0].clone()
+            },
+        ];
         assert!(sheets_to_toml(&dup, &o).is_err());
     }
 

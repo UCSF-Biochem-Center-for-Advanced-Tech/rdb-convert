@@ -214,7 +214,12 @@ impl Template {
         if let Some(l @ Element::Lead { .. }) = self.five.first() {
             five.push(l.clone());
         }
-        five.extend(self.three.iter().rev().map(|e| flip(e, self.rates.five, false)));
+        five.extend(
+            self.three
+                .iter()
+                .rev()
+                .map(|e| flip(e, self.rates.five, false)),
+        );
         let three: Vec<Element> = self
             .five
             .iter()
@@ -355,7 +360,10 @@ pub fn builtin_constants() -> IndexMap<String, String> {
         ("SmallRNA_R2", "TGGAATTCTCGGGTGCCAAGGAACTCCAGTCAC"),
         ("NexteraR1", "TCGTCGGCAGCGTCAGATGTGTATAAGAGACAG"),
         // Single-index TruSeq universal adapter: P5 runs straight into Read 1 (sharing ACAC).
-        ("TruSeq_P5R1", "AATGATACGGCGACCACCGAGATCTACACTCTTTCCCTACACGACGCTCTTCCGATCT"),
+        (
+            "TruSeq_P5R1",
+            "AATGATACGGCGACCACCGAGATCTACACTCTTTCCCTACACGACGCTCTTCCGATCT",
+        ),
         // TruSeq Small RNA 5' adapter (RA5), right after P5.
         ("SmallRNA_5p", "GTTCAGAGTTCTACAGTCCGACGATC"),
         ("Nextera_3p", "CTGTCTCTTATACACATCTCCGAGCCCACGAGAC"),
@@ -475,7 +483,11 @@ mod tests {
             _ => panic!(),
         }
         // Nothing after the insert: cannot be read from the other end.
-        let liu = Template::parse("{P5} [i5:8] {LiuR1} [ins]", &consts(), ErrorRates::default());
+        let liu = Template::parse(
+            "{P5} [i5:8] {LiuR1} [ins]",
+            &consts(),
+            ErrorRates::default(),
+        );
         assert!(liu.unwrap().reversed().is_err());
     }
 
@@ -488,7 +500,8 @@ mod tests {
                 ErrorRates::default(),
             )
             .unwrap_or_else(|e| panic!("{name}: {e}"));
-            t.reversed().unwrap_or_else(|e| panic!("{name} reversed: {e}"));
+            t.reversed()
+                .unwrap_or_else(|e| panic!("{name} reversed: {e}"));
         }
     }
 
@@ -499,7 +512,8 @@ mod tests {
         assert!(Template::parse("[i5:8] {P5} [ins]", &c, ErrorRates::default()).is_err()); // unanchored index
         // An index right after the insert is placed back from the constant after it (native
         // SBX sample ids); without such a constant it cannot be placed.
-        let t = Template::parse("{P5} [i5:8] [ins] [i7:8] {P7rc}", &c, ErrorRates::default()).unwrap();
+        let t =
+            Template::parse("{P5} [i5:8] [ins] [i7:8] {P7rc}", &c, ErrorRates::default()).unwrap();
         assert_eq!(t.three_anchor(), Some((1, 8)));
         assert!(t.reversed().is_ok());
         assert!(Template::parse("{P5} [ins] [i7:8]", &c, ErrorRates::default()).is_err());

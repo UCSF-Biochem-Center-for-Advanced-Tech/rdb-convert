@@ -79,7 +79,11 @@ fn main() -> Result<()> {
             ensure!(!p.exists(), "{} exists", p.display());
             std::fs::write(&p, toml)?;
             if ready {
-                eprintln!("wrote {}: rdb-convert --config {}", p.display(), p.display());
+                eprintln!(
+                    "wrote {}: rdb-convert --config {}",
+                    p.display(),
+                    p.display()
+                );
             } else {
                 eprintln!(
                     "wrote {}: fill in what is marked (guessed structures, run input/output), \

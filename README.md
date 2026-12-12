@@ -175,7 +175,8 @@ OUT/
     demux_samples.tsv         per sample: reads, full/partial, written, index mismatches,
                               which index assigned the read, 3' adapter seen, mean insert
     undetermined.tsv          unassigned reads by reason
-    structures.tsv            reads per structure, full/partial, lead-length histogram
+    structures.tsv            reads per structure, full/partial, lead-length histogram,
+                              chance index matches per slot and whether the slot is dense
     read_lengths.tsv          1 bp length histograms: raw and trimmed, full and partial
     index_orientation.tsv     how `auto` orientations were decided
     rdb_inputs.tsv            each input file: device, chunk, reads
@@ -216,6 +217,7 @@ One TOML per run, with four sections. Generate it with `sheet2toml`, or write it
 | `trim` | `true` | `false` writes whole reads instead of the insert. Default for every project; a structure's or project's own `trim` (or a 10x built-in's `false`) wins |
 | `partial_reads` | `"include"` | `include` (with the full reads), `exclude` (counted, not written), `separate` (`<Project>/partial/`) |
 | `min_adapter_overlap` | 6 | Bases of the 3' adapter needed at the end of a read to call it full |
+| `max_index_chance` | 0.05 | An index slot is *dense* when more than this share of random windows lies within some sample's allowance (large sheets, short indexes). On a dense slot a call resting on one index needs it exact. `1.0` turns this off |
 
 ### `[constants]`
 
@@ -388,13 +390,27 @@ i5-only CRISPR screen on one run):
    5' constant is damaged beyond recognition, the indexes are placed from the other (which
    must then match more closely). The structure with the fewest edits wins.
 2. **Indexes.** The index slots between constants are compared with every sample's indexes,
-   by edit distance, within `index_mismatches`.
+   by edit distance, within `index_mismatches`. Every index's edit neighbours are
+   precomputed, so a read costs the same few lookups whether the sheet has 10 samples or
+   1,000 (identical results to searching sample by sample, which is used for windows with N
+   and for tables that would be too large).
 3. **Sample.** With the default `unique` rule, an index that identifies one sample on its own
    assigns the read; an index matching no sample (a sequencing error) is ignored; indexes
    naming two different samples are a conflict and the read goes to Undetermined. Conflicts
    are real: on a pooled run they are mostly molecules carrying a swapped end (as with
    Illumina index hopping, from amplifying pooled libraries), not misread indexes, so neither
    index alone can be trusted.
+
+   **Large sheets.** The more samples, the more often a damaged index lands within one edit
+   of *some* sample by chance. rdb-convert estimates this per index slot at startup (share
+   of random windows matching a sample, printed and in `structures.tsv`). Above
+   `max_index_chance` (5%) the slot is *dense*: a call resting on that index alone needs it
+   exact, and a match with an edit to another sample no longer counts as a conflict; both
+   indexes agreeing may still each carry an edit. Measured on CAT02 with 370 added decoy
+   samples (10% chance), reads put in a nonexistent sample fell from 1.76% to 0.05% and
+   conflicts from 85,149 to 19,020; the price is the one-index reads with an edit (there
+   about 92% right), which go to Undetermined as `index_missing`. Typical sheets (CAT02's 14
+   libraries: 0.4%; R3's Liu i5-only set: 3.4%) are not dense and unchanged.
 4. **Full or partial, and trimming.** The 3' adapter is searched along the insert (or a
    prefix of it at the very end of the read). Found: the read is *full*, trimmed to the
    insert. Not found: *partial*, kept to the end of the read.
@@ -406,7 +422,8 @@ i5-only CRISPR screen on one run):
 
 - **Speed:** a 24-billion-read run (2.8 TB of RDB) in 20 minutes on a 256-core host, about
   20 million reads/s, 7.6 GB of memory. Raw FASTQ input is limited by gzip decoding, one
-  thread per input file.
+  thread per input file. Index matching does not slow with sheet size: 6 M CAT02 reads took
+  49-57 CPU-seconds with 14, 64, 384 or 1,014 samples (before 0.3.6: 52 to 646).
 - **Against XOOS demux** (custom designs): validated on seven runs; on a 120-million-read 10x
   Multiome subset, per-library counts within 1% of XOOS, with 0.05% of reads put in different
   libraries.

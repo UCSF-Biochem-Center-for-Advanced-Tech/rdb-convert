@@ -109,7 +109,18 @@ struct RunSection {
     partial_reads: PartialReads,
     #[serde(default = "six")]
     min_adapter_overlap: usize,
+    /// Index slots where more than this share of random windows lie within some sample's
+    /// allowance are "dense": a call resting on one index there needs it exact.
+    #[serde(default = "chance_default")]
+    max_index_chance: f64,
 }
+
+fn chance_default() -> f64 {
+    DEFAULT_MAX_INDEX_CHANCE
+}
+
+/// Default for `[run] max_index_chance`.
+pub const DEFAULT_MAX_INDEX_CHANCE: f64 = 0.05;
 
 fn six() -> usize {
     6
@@ -234,6 +245,7 @@ pub struct Design {
     pub output: Option<PathBuf>,
     pub lane: Option<u32>,
     pub min_trimmed_length: usize,
+    pub max_index_chance: f64,
     pub constants: IndexMap<String, String>,
     pub structures: Vec<Structure>,
     pub projects: Vec<Project>,
@@ -289,7 +301,11 @@ impl Design {
         let mut v = Vec::new();
         for (i, p) in self.projects.iter().enumerate() {
             for (k, slot) in [(0, Slot::I5), (1, Slot::I7)] {
-                if p.auto[k] && self.samples.iter().any(|s| s.project == i && s.index[k].is_some())
+                if p.auto[k]
+                    && self
+                        .samples
+                        .iter()
+                        .any(|s| s.project == i && s.index[k].is_some())
                 {
                     v.push((i, slot));
                 }
@@ -298,7 +314,11 @@ impl Design {
         v
     }
 
-    fn parse_with(text: &str, path: &Path, chosen: &[(String, Slot, Orientation)]) -> Result<Design> {
+    fn parse_with(
+        text: &str,
+        path: &Path,
+        chosen: &[(String, Slot, Orientation)],
+    ) -> Result<Design> {
         let f: File = toml::from_str(text)?;
         let mut unresolved = false;
         let mut constants = builtin_constants();
@@ -353,7 +373,13 @@ impl Design {
                 let mut seen: Vec<usize> = p
                     .samples
                     .iter()
-                    .filter_map(|e| if pick == 0 { e.i5.as_ref() } else { e.i7.as_ref() })
+                    .filter_map(|e| {
+                        if pick == 0 {
+                            e.i5.as_ref()
+                        } else {
+                            e.i7.as_ref()
+                        }
+                    })
                     .map(|x| x.trim().len())
                     .collect();
                 seen.sort();
@@ -467,13 +493,10 @@ impl Design {
                 }
                 _ => {}
             }
-            let adapter_alts: Vec<String> =
-                match tmpl.three_anchor().map(|(p, _)| &tmpl.three[p]) {
-                    Some(Element::Fixed { alts, .. }) => {
-                        alts.iter().map(|a| a.name.clone()).collect()
-                    }
-                    _ => Vec::new(),
-                };
+            let adapter_alts: Vec<String> = match tmpl.three_anchor().map(|(p, _)| &tmpl.three[p]) {
+                Some(Element::Fixed { alts, .. }) => alts.iter().map(|a| a.name.clone()).collect(),
+                _ => Vec::new(),
+            };
             let trim = p
                 .trim
                 .or(structures[si].trim)
@@ -634,6 +657,7 @@ impl Design {
             output: f.run.output,
             lane: f.run.lane,
             min_trimmed_length: f.run.min_trimmed_length,
+            max_index_chance: f.run.max_index_chance,
             constants,
             structures,
             projects,

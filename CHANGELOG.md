@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.3.6 (2026-12-11)
+
+### Added
+- Large sample sheets no longer slow demultiplexing. Every index's edit neighbours are
+  precomputed per structure, so a read costs a fixed number of hash lookups instead of an
+  edit-distance search per sample. Results are identical (checked byte-for-byte with 14, 64,
+  384 and 1,014 samples); windows with N, and tables over 6 M entries, use the per-sample
+  search. 6 M CAT02 reads, 32 threads: 1,014 samples 646 -> 55 CPU-s (22.3 -> 4.1 s wall).
+- Dense index slots (`[run] max_index_chance`, default 0.05): when more than that share of
+  random index windows matches some sample, a call resting on one index needs it exact and a
+  match with an edit to another sample does not make a conflict. On CAT02 with 370 decoy
+  samples, reads assigned to nonexistent samples fell from 1.76% to 0.05% (one-index reads
+  with an edit go to `index_missing` instead). The chance per slot is printed at startup and
+  reported in `structures.tsv` (`i5_chance`, `i7_chance`, `i5_exact_alone`, `i7_exact_alone`).
+
+Output for sheets with no dense slot is byte-identical to 0.3.5 (R3, CAT02).
+
 ## 0.3.5 (2026-12-10)
 
 ### Added

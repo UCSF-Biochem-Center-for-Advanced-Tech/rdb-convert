@@ -22,6 +22,7 @@ use std::ops::Range;
 
 use crate::align::{Pattern, revcomp};
 use crate::config::{Design, IndexRequired, Orientation, PartialReads, slot_ix};
+use crate::fastidx::SlotTable;
 use crate::template::{Element, Slot, Template};
 
 /// Reads in which some sample's index was seen each way, for one auto (project, slot).
@@ -189,11 +190,15 @@ fn parse_five(t: &Template, read: &[u8]) -> Option<Five> {
     if let Some(f) = parse_five_skipping(t, read, None) {
         return Some(f);
     }
-    let required = t
-        .five
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| matches!(e, Element::Fixed { optional: false, .. }));
+    let required = t.five.iter().enumerate().filter(|(_, e)| {
+        matches!(
+            e,
+            Element::Fixed {
+                optional: false,
+                ..
+            }
+        )
+    });
     let mut best: Option<Five> = None;
     for (i, _) in required {
         if let Some(f) = parse_five_skipping(t, read, Some(i))
@@ -245,7 +250,10 @@ fn parse_five_skipping(t: &Template, read: &[u8], skip: Option<usize>) -> Option
                 let (lo, hi) = if first {
                     (lead_min.saturating_sub(SLACK), lead_max + m + k + SLACK)
                 } else if let Some((vlo, vhi, _)) = virtual_first {
-                    ((vlo + gap).saturating_sub(SLACK + k), vhi + gap + m + k + SLACK)
+                    (
+                        (vlo + gap).saturating_sub(SLACK + k),
+                        vhi + gap + m + k + SLACK,
+                    )
                 } else {
                     ((cur + gap).saturating_sub(SLACK), cur + gap + m + k + SLACK)
                 };
@@ -415,13 +423,126 @@ pub struct Demuxer {
     pub design: Design,
     /// How auto orientations were decided (empty if none).
     pub votes: Vec<OrientationVote>,
+    /// Per structure: index lookup tables and how crowded each index slot is.
+    pub fast: Vec<StructFast>,
+}
+
+/// Per structure: index lookup tables, and chance matches per slot.
+pub struct StructFast {
+    /// [forward, reversed][i5, i7]; None where no sample has the index or the table would be
+    /// too large (then indexes are searched sample by sample).
+    tables: [[Option<SlotTable>; 2]; 2],
+    /// Share of random index windows (index length + 2 x INDEX_WIDEN) within some sample's
+    /// allowance, per slot; None where no sample has the index.
+    pub chance: [Option<f64>; 2],
+    /// Chance above `max_index_chance`: a call resting on this index alone needs it exact,
+    /// and a match with edits to another sample does not veto.
+    pub dense: [bool; 2],
+    /// [i5 read][i7 read]: does some sample (not index_required i5/i7) have none of its
+    /// indexes read, which makes an unassigned read "missing"?
+    unread_missing: [[bool; 2]; 2],
+}
+
+/// Random index windows drawn to estimate chance matches.
+const CHANCE_WINDOWS: usize = 20_000;
+
+impl StructFast {
+    fn build(d: &Design, st: usize, budget: &mut usize) -> StructFast {
+        let members = &d.structures[st].samples;
+        let mut tables: [[Option<SlotTable>; 2]; 2] = Default::default();
+        for (dir, rev) in [(0, false), (1, true)] {
+            if rev && d.structures[st].reverse.is_none() {
+                continue;
+            }
+            for (k, table) in tables[dir].iter_mut().enumerate() {
+                let seqs: Vec<(usize, Vec<u8>, u32)> = members
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(n, &si)| {
+                        let s = &d.samples[si];
+                        let x = s.index[k].as_ref()?;
+                        Some((n, if rev { revcomp(x) } else { x.clone() }, s.mismatches))
+                    })
+                    .collect();
+                let list: Vec<(usize, &[u8], u32)> = seqs
+                    .iter()
+                    .map(|(n, x, m)| (*n, x.as_slice(), *m))
+                    .collect();
+                *table = SlotTable::build(&list, budget);
+            }
+        }
+        // Chance matches: random ACGT windows the width the demultiplexer reads.
+        let mut chance = [None; 2];
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64 ^ st as u64;
+        for (k, c) in chance.iter_mut().enumerate() {
+            let pats: Vec<(&Pattern, u32)> = members
+                .iter()
+                .filter_map(|&si| {
+                    let s = &d.samples[si];
+                    Some((s.index_pattern[k].as_ref()?, s.mismatches))
+                })
+                .collect();
+            let Some(len) = members
+                .iter()
+                .filter_map(|&si| d.samples[si].index[k].as_ref())
+                .map(|x| x.len())
+                .max()
+            else {
+                continue;
+            };
+            let mut out = Vec::new();
+            let mut hits = 0usize;
+            let mut w = vec![b'A'; len + 2 * INDEX_WIDEN];
+            for _ in 0..CHANCE_WINDOWS {
+                for b in w.iter_mut() {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 7;
+                    rng ^= rng << 17;
+                    *b = b"ACGT"[(rng >> 33) as usize % 4];
+                }
+                let hit = match &tables[0][k] {
+                    Some(t) => {
+                        t.lookup(&w, &mut out);
+                        out.iter()
+                            .any(|&(n, x)| x as u32 <= d.samples[members[n as usize]].mismatches)
+                    }
+                    None => pats.iter().any(|(p, m)| p.best(&w) <= *m),
+                };
+                hits += hit as usize;
+            }
+            *c = Some(hits as f64 / CHANCE_WINDOWS as f64);
+        }
+        let dense = [0, 1].map(|k| chance[k].is_some_and(|c| c > d.max_index_chance));
+        let mut unread_missing = [[false; 2]; 2];
+        for (r5, row) in unread_missing.iter_mut().enumerate() {
+            for (r7, cell) in row.iter_mut().enumerate() {
+                let read = [r5 == 1, r7 == 1];
+                *cell = members.iter().any(|&si| {
+                    let s = &d.samples[si];
+                    !matches!(s.index_required, IndexRequired::I5 | IndexRequired::I7)
+                        && !(0..2).any(|k| s.index[k].is_some() && read[k])
+                });
+            }
+        }
+        StructFast {
+            tables,
+            chance,
+            dense,
+            unread_missing,
+        }
+    }
 }
 
 impl Demuxer {
     pub fn new(design: Design) -> Self {
+        let mut budget = crate::fastidx::MAX_ENTRIES;
+        let fast = (0..design.structures.len())
+            .map(|st| StructFast::build(&design, st, &mut budget))
+            .collect();
         Demuxer {
             design,
             votes: Vec::new(),
+            fast,
         }
     }
 
@@ -479,7 +600,83 @@ impl Demuxer {
             bad.join("\n  ")
         );
         let design = d.resolve_orientation(&choices)?;
-        Ok(Demuxer { design, votes })
+        let mut dm = Demuxer::new(design);
+        dm.votes = votes;
+        Ok(dm)
+    }
+
+    /// Distances of the samples that may match, per slot: `None` where the sample has no
+    /// such index or the slot was not read. Through the lookup tables when they exist and the
+    /// windows are plain ACGT (then only samples within their allowance on some slot are
+    /// listed, other distances capped at the table radius + 1); otherwise every sample of the
+    /// structure, searched directly. Both give the same calls.
+    fn candidates(
+        &self,
+        st: usize,
+        rev: bool,
+        obs: &[Option<&[u8]>; 2],
+    ) -> Vec<(usize, [Option<u32>; 2])> {
+        let d = &self.design;
+        let members = &d.structures[st].samples;
+        let pattern = |si: usize, k: usize| {
+            let s = &d.samples[si];
+            if rev {
+                s.index_pattern_rc[k].as_ref()
+            } else {
+                s.index_pattern[k].as_ref()
+            }
+        };
+        let tables = &self.fast[st].tables[rev as usize];
+        let fast = (0..2).all(|k| {
+            obs[k].is_none()
+                || tables[k].is_some()
+                || members.iter().all(|&si| pattern(si, k).is_none())
+        });
+        if fast {
+            let mut found: [Vec<(u32, u8)>; 2] = [Vec::new(), Vec::new()];
+            let mut ok = true;
+            for k in 0..2 {
+                if let (Some(w), Some(t)) = (obs[k], &tables[k]) {
+                    ok &= t.lookup(w, &mut found[k]).is_some();
+                }
+            }
+            if ok {
+                let mut ns: Vec<u32> = found[0].iter().chain(&found[1]).map(|x| x.0).collect();
+                ns.sort_unstable();
+                ns.dedup();
+                return ns
+                    .into_iter()
+                    .map(|n| {
+                        let si = members[n as usize];
+                        let mut dist = [None; 2];
+                        for k in 0..2 {
+                            if pattern(si, k).is_some() && obs[k].is_some() {
+                                let cap = tables[k].as_ref().map_or(0, |t| t.m) + 1;
+                                dist[k] = Some(
+                                    found[k]
+                                        .iter()
+                                        .find(|x| x.0 == n)
+                                        .map_or(cap, |x| x.1 as u32),
+                                );
+                            }
+                        }
+                        (si, dist)
+                    })
+                    .collect();
+            }
+        }
+        members
+            .iter()
+            .map(|&si| {
+                let mut dist = [None::<u32>; 2];
+                for k in 0..2 {
+                    if let (Some(bc), Some(o)) = (pattern(si, k), obs[k]) {
+                        dist[k] = Some(bc.best(o));
+                    }
+                }
+                (si, dist)
+            })
+            .collect()
     }
 
     fn assign(
@@ -494,59 +691,55 @@ impl Demuxer {
             &read[r.start.saturating_sub(INDEX_WIDEN)..(r.end + INDEX_WIDEN).min(read.len())]
         };
         let obs: [Option<&[u8]>; 2] = [idx[0].as_ref().map(widen), idx[1].as_ref().map(widen)];
+        let fx = &self.fast[st];
+        // Dense slot (a random window often lies within some sample's allowance): a match
+        // there with edits is evidence only when the other index agrees.
+        let strong = |k: usize, dist: u32| !fx.dense[k] || dist == 0;
         let mut best: Option<(u32, usize, [bool; 2])> = None;
         let mut tie = false;
-        let mut missing = false;
+        // Samples left out of the candidates (no slot within allowance) can only make the
+        // read "missing", when none of their indexes was read.
+        let mut missing = fx.unread_missing[obs[0].is_some() as usize][obs[1].is_some() as usize];
         let mut matched_on = [false; 2]; // some sample matched on this slot alone
         let mut matched_sample = [usize::MAX; 2];
         let mut conflict = false;
         // Distances first: the unique rule needs to know which samples each slot matches.
-        let dists: Vec<[Option<u32>; 2]> = d.structures[st]
-            .samples
-            .iter()
-            .map(|&si| {
-                let s = &d.samples[si];
-                let patterns = if rev {
-                    &s.index_pattern_rc
-                } else {
-                    &s.index_pattern
-                };
-                let mut dist = [None::<u32>; 2];
-                for k in 0..2 {
-                    if let (Some(bc), Some(o)) = (&patterns[k], obs[k]) {
-                        dist[k] = Some(bc.best(o));
-                    }
-                }
-                dist
-            })
-            .collect();
-        // Samples each slot matches (within each sample's allowance).
-        let mut slot_matches: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
-        for (n, &si) in d.structures[st].samples.iter().enumerate() {
+        let dists = self.candidates(st, rev, &obs);
+        // Samples each slot matches (within each sample's allowance), with the distance.
+        let mut slot_matches: [Vec<(usize, u32)>; 2] = [Vec::new(), Vec::new()];
+        for &(si, dist) in &dists {
             for k in 0..2 {
-                if dists[n][k].is_some_and(|x| x <= d.samples[si].mismatches) {
-                    matched_on[k] = true;
-                    matched_sample[k] = si;
-                    slot_matches[k].push(si);
+                if let Some(x) = dist[k].filter(|&x| x <= d.samples[si].mismatches) {
+                    if strong(k, x) {
+                        matched_on[k] = true;
+                        matched_sample[k] = si;
+                    }
+                    slot_matches[k].push((si, x));
                 }
             }
         }
-        for (n, &si) in d.structures[st].samples.iter().enumerate() {
+        for &(si, dist) in &dists {
             let s = &d.samples[si];
-            let dist = dists[n];
             let ok = |k: usize| dist[k].is_some_and(|x| x <= s.mismatches);
             let has = |k: usize| s.index[k].is_some();
             let seen = |k: usize| dist[k].is_some();
+            let firm = |k: usize| dist[k].is_some_and(|x| strong(k, x));
             let unique = |missing: &mut bool| {
                 // Indexes that match this sample decide; one that matches no sample at all
                 // (sequencing errors) is ignored; one that matches another sample is a
-                // conflict.
-                let other = |k: usize| slot_matches[k].iter().any(|&x| x != si);
+                // conflict (on a dense slot only if exact).
+                let other = |k: usize| {
+                    slot_matches[k]
+                        .iter()
+                        .any(|&(x, dx)| x != si && strong(k, dx))
+                };
                 let good: Vec<usize> = (0..2).filter(|&k| has(k) && ok(k)).collect();
                 let all_good = (0..2).all(|k| !has(k) || ok(k));
                 let alone = good.iter().any(|&k| s.alone_on[k]);
                 let vetoed = (0..2).any(|k| has(k) && seen(k) && !ok(k) && other(k));
-                let pass = !good.is_empty() && !vetoed && (all_good || alone);
+                // A call resting on one index needs it exact on a dense slot.
+                let firm_enough = good.len() >= 2 || good.iter().all(|&k| firm(k));
+                let pass = !good.is_empty() && !vetoed && (all_good || alone) && firm_enough;
                 if !good.is_empty() && !pass && !vetoed {
                     *missing = true;
                 }
@@ -556,8 +749,8 @@ impl Demuxer {
                 (pass, [has(0) && ok(0), has(1) && ok(1)])
             };
             let (pass, used) = match s.index_required {
-                IndexRequired::I5 => (ok(0), [true, false]),
-                IndexRequired::I7 => (ok(1), [false, true]),
+                IndexRequired::I5 => (ok(0) && firm(0), [true, false]),
+                IndexRequired::I7 => (ok(1) && firm(1), [false, true]),
                 IndexRequired::All => {
                     let all_seen = (0..2).all(|k| !has(k) || seen(k));
                     let all_ok = (0..2).all(|k| !has(k) || ok(k));
@@ -572,7 +765,10 @@ impl Demuxer {
                     let seen_ok = (0..2).all(|k| !(has(k) && seen(k)) || ok(k));
                     let all_seen = (0..2).all(|k| !has(k) || seen(k));
                     let alone = (0..2).any(|k| has(k) && seen(k) && s.alone_on[k]);
-                    let pass = any_seen && seen_ok && (all_seen || alone);
+                    let n_seen = (0..2).filter(|&k| has(k) && seen(k)).count();
+                    let firm_enough =
+                        n_seen >= 2 || (0..2).all(|k| !(has(k) && seen(k)) || firm(k));
+                    let pass = any_seen && seen_ok && (all_seen || alone) && firm_enough;
                     if any_seen && seen_ok && !pass {
                         missing = true;
                     }
@@ -744,8 +940,8 @@ impl Demuxer {
                     let Some(r) = five.idx[k].clone().or(three.idx[k].clone()) else {
                         continue;
                     };
-                    let w = &read
-                        [r.start.saturating_sub(INDEX_WIDEN)..(r.end + INDEX_WIDEN).min(read.len())];
+                    let w = &read[r.start.saturating_sub(INDEX_WIDEN)
+                        ..(r.end + INDEX_WIDEN).min(read.len())];
                     window.clear();
                     if rev {
                         window.extend(revcomp(w));
@@ -970,14 +1166,11 @@ impl DemuxStats {
                 s.by_i7_only += 1;
             }
             if c.full
-                && let (Some(want), Some(alt), Some(Element::Fixed { alts, .. })) = (
-                    &d.samples[si].adapter_3p,
-                    c.alt,
-                    {
+                && let (Some(want), Some(alt), Some(Element::Fixed { alts, .. })) =
+                    (&d.samples[si].adapter_3p, c.alt, {
                         let t = &d.structures[c.structure.unwrap()].template;
                         t.three_anchor().map(|(p, _)| &t.three[p])
-                    },
-                )
+                    })
             {
                 if alts[alt as usize].name == *want {
                     s.adapter_expected += 1;
@@ -1025,6 +1218,42 @@ mod tests {
         assert_eq!(c.lead, 6);
         assert_eq!(c.used, [true, true]);
         assert_eq!(c.dist, 0);
+    }
+
+    /// On a dense index slot a call resting on one index needs it exact; both indexes
+    /// agreeing may each carry an edit. Not dense: one edit alone is enough.
+    #[test]
+    fn dense_slots_need_exact_single_index_calls() {
+        let text = |limit: &str| {
+            std::fs::read_to_string(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("docs/examples/20261123_SEQ1022_Q1_R3.rdb-convert.toml"),
+            )
+            .unwrap()
+            .replace("[run]\n", &format!("[run]\nmax_index_chance = {limit}\n"))
+        };
+        let load =
+            |limit: &str| Demuxer::new(Design::parse(&text(limit), Path::new("r3.toml")).unwrap());
+        let (dense, loose) = (load("0.0"), load("1.0"));
+        assert!(dense.fast.iter().all(|f| {
+            f.dense
+                .iter()
+                .zip(&f.chance)
+                .all(|(d, c)| *d == c.is_some_and(|c| c > 0.0))
+        }));
+        assert!(loose.fast.iter().all(|f| f.dense == [false, false]));
+        // GDO partial read, i5 only, one substitution (GACTGTCAAT -> GACTGTGAAT).
+        let read = format!("AACAA{P5}GACTGTGAAT{R1}{INSERT}");
+        assert_eq!(loose.classify(read.as_bytes()).reason, Reason::Assigned);
+        assert_eq!(dense.classify(read.as_bytes()).reason, Reason::IndexMissing);
+        // Exact: assigned either way.
+        let read = format!("AACAA{P5}GACTGTCAAT{R1}{INSERT}");
+        assert_eq!(dense.classify(read.as_bytes()).reason, Reason::Assigned);
+        // Full GEX read, one edit in each index: the two agree, assigned either way.
+        let read = format!("CAACAA{P5}TGTTATGGTT{R1}{INSERT}{SRNA}GTCACGCGTG{P7RC}");
+        let c = dense.classify(read.as_bytes());
+        assert_eq!(c.reason, Reason::Assigned);
+        assert_eq!((c.used, c.dist), ([true, true], 2));
     }
 
     #[test]
@@ -1169,7 +1398,10 @@ samples = [
         // Read from the other end.
         let read = format!("CAACAA{}", rc(&molecule));
         let c = dm.classify(read.as_bytes());
-        assert_eq!((c.reason, c.full, c.reverse), (Reason::Assigned, true, true));
+        assert_eq!(
+            (c.reason, c.full, c.reverse),
+            (Reason::Assigned, true, true)
+        );
         assert_eq!(id(&c), "A");
         assert_eq!(&read[c.insert.clone()], rc(INSERT));
         // Ids of two samples: conflict.
@@ -1206,8 +1438,16 @@ samples = [
         assert_eq!(both.design.samples[c.sample.unwrap()].id, "ABLG01_GEX");
         assert_eq!(&damaged[c.insert.clone()], rc(INSERT));
         // Both gone: no structure.
-        let damaged = format!("CAACAA{}{}{}{tail}", &junk[..P7RC.len()], &head[..10], &junk[..SRNA.len()]);
-        assert_eq!(both.classify(damaged.as_bytes()).reason, Reason::NoStructure);
+        let damaged = format!(
+            "CAACAA{}{}{}{tail}",
+            &junk[..P7RC.len()],
+            &head[..10],
+            &junk[..SRNA.len()]
+        );
+        assert_eq!(
+            both.classify(damaged.as_bytes()).reason,
+            Reason::NoStructure
+        );
         // Intact reads still use both landmarks.
         let c = both.classify(format!("CAACAA{read}").as_bytes());
         assert!(!c.one_landmark);
@@ -1217,7 +1457,10 @@ samples = [
     fn auto_orientation() {
         let d = r3_with(|t| {
             t.replace("i5_orientation = \"revcomp\"", "i5_orientation = \"auto\"")
-                .replace("i5_orientation = \"as_written\"", "i5_orientation = \"auto\"")
+                .replace(
+                    "i5_orientation = \"as_written\"",
+                    "i5_orientation = \"auto\"",
+                )
         });
         assert!(d.unresolved);
         assert_eq!(d.auto_slots().len(), 2);
@@ -1230,11 +1473,19 @@ samples = [
         let dm = Demuxer::with_auto_orientation(d.clone(), &reads).unwrap();
         assert!(!dm.design.unresolved);
         let o = |name: &str| {
-            dm.design.projects.iter().find(|p| p.name == name).unwrap().orientation[0]
+            dm.design
+                .projects
+                .iter()
+                .find(|p| p.name == name)
+                .unwrap()
+                .orientation[0]
         };
         assert_eq!(o("ABLG01"), Orientation::Revcomp);
         assert_eq!(o("V3-Liu-Lab"), Orientation::AsWritten);
-        assert_eq!(dm.design.samples[0].index[0].as_deref(), Some(b"TGTTATCGTT".as_slice()));
+        assert_eq!(
+            dm.design.samples[0].index[0].as_deref(),
+            Some(b"TGTTATCGTT".as_slice())
+        );
         // Too few reads: as_written, flagged.
         let few = Demuxer::with_auto_orientation(d.clone(), &reads[..20]).unwrap();
         assert!(few.votes.iter().all(|v| v.fallback));
