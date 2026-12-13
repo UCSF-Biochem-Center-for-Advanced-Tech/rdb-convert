@@ -405,7 +405,7 @@ i5-only CRISPR screen on one run):
    **Reads with no 5' side** (they start inside the insert): the 3' adapter is searched for
    anywhere in the read and the index after it (i7) assigns the read, provided that index
    names one sample on its own (`rescue_3p`; `five_prime_missing` in `demux_samples.tsv`).
-   The insert is written from the read start. 10x Flex R4: +13.1% of reads, split between
+   The insert is written from the read start. 10x Flex R4: +14.1% of reads, split between
    the GEX and guide libraries like the rest.
 
    Both are weak placements: on a dense slot they need an exact index.
@@ -434,7 +434,9 @@ i5-only CRISPR screen on one run):
 4. **Full or partial, and trimming.** The 3' adapter is searched along the insert (or a
    prefix of it at the very end of the read). Found: the read is *full*, trimmed to the
    insert. Not found: *partial*, kept to the end of the read.
-5. **Why not assigned.** Every Undetermined read gets a reason (`undetermined.tsv`).
+5. **Why not assigned.** Every Undetermined read gets a reason (`undetermined.tsv`, and on
+   the read name in `Undetermined_*.fastq.gz`: `@id:no_index_match 1:N:0:{i7}+{i5} st:NAME`,
+   with the index windows read when a structure was found).
    No 5' side found is split by what the read looks like: `ends_in_5p_adapter` (the first
    5' constant is there but the read ends before the insert), `starts_in_insert` (a 3'
    adapter but no sample from the index after it), `low_complexity` (homopolymer of 15+,

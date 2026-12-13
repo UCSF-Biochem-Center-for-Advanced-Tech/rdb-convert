@@ -254,12 +254,7 @@ fn parse_five(t: &Template, read: &[u8]) -> Option<Five> {
 
 /// `skip`: position in `t.five` of a required constant to treat as missing.
 /// `clip`: the first constant may be cut short at the read start.
-fn parse_five_skipping(
-    t: &Template,
-    read: &[u8],
-    skip: Option<usize>,
-    clip: bool,
-) -> Option<Five> {
+fn parse_five_skipping(t: &Template, read: &[u8], skip: Option<usize>, clip: bool) -> Option<Five> {
     let (lead_min, lead_max) = t.lead().unwrap_or((0, 0));
     let mut f = Five::default();
     let mut cur = 0usize;
@@ -994,7 +989,8 @@ impl Demuxer {
                 if !s.rescue_3p || !t.has_three_index() {
                     continue;
                 }
-                // Only an index read in full can assign.
+                // Only an index read in full can assign: the window between the constants
+                // around it may be a few bases off its length (SBX insertions, deletions).
                 let lens: Vec<(usize, usize)> = t
                     .three
                     .iter()
@@ -1005,7 +1001,9 @@ impl Demuxer {
                     .collect();
                 let mut idx: [Option<Range<usize>>; 2] = [None, None];
                 for (k, n) in lens {
-                    idx[k] = th.idx[k].clone().filter(|r| r.len() == n && r.end <= read.len());
+                    idx[k] = th.idx[k]
+                        .clone()
+                        .filter(|r| r.len().abs_diff(n) <= SLACK && r.end <= read.len());
                 }
                 if idx.iter().all(|x| x.is_none()) {
                     continue;
@@ -1771,6 +1769,13 @@ samples = [
         assert_eq!(dm.design.samples[c.sample.unwrap()].id, "ABLG01_GEX");
         assert_eq!(&read[c.insert.clone()], INSERT);
         assert_eq!(c.used, [false, true]);
+        // i7 with a base lost, and with one gained: still assigned.
+        for i7 in ["GTCACGGTG", "GTCACGGGTTG"] {
+            let read = format!("{INSERT}{SRNA}{i7}{P7RC}");
+            let c = dm.classify(read.as_bytes());
+            assert_eq!(c.reason, Reason::Assigned, "{i7}");
+            assert!(c.five_missing);
+        }
         // The adapter without a readable i7 (read ends): not assigned.
         let read = format!("{INSERT}{SRNA}GTCA");
         assert_eq!(dm.classify(read.as_bytes()).reason, Reason::StartsInInsert);

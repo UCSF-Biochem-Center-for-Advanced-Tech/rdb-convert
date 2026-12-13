@@ -639,10 +639,11 @@ impl Design {
         // a neighbour gets fewer mismatches instead of the whole sheet being refused.
         let mut notes = Vec::new();
         for st in structures.iter().filter(|_| !unresolved) {
-            let dist = |sa: &Sample, sb: &Sample, k: usize, cap: u32| match (&sa.index[k], &sb.index[k]) {
-                (Some(x), Some(y)) => Some(edit_distance(x, y, cap)),
-                _ => None,
-            };
+            let dist =
+                |sa: &Sample, sb: &Sample, k: usize, cap: u32| match (&sa.index[k], &sb.index[k]) {
+                    (Some(x), Some(y)) => Some(edit_distance(x, y, cap)),
+                    _ => None,
+                };
             loop {
                 let mut changed = false;
                 for (n, &a) in st.samples.iter().enumerate() {
@@ -650,7 +651,8 @@ impl Design {
                         let (sa, sb) = (&samples[a], &samples[b]);
                         let cap = sa.mismatches + sb.mismatches;
                         let used: Vec<usize> = (0..2).filter(|&k| sa.index[k].is_some()).collect();
-                        let ds: Vec<Option<u32>> = used.iter().map(|&k| dist(sa, sb, k, cap)).collect();
+                        let ds: Vec<Option<u32>> =
+                            used.iter().map(|&k| dist(sa, sb, k, cap)).collect();
                         if !ds.iter().all(|d| d.is_some_and(|d| d <= cap)) {
                             continue;
                         }

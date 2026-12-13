@@ -4,7 +4,7 @@
 
 Lessons from rerunning all nine SBX runs with 0.3.5. Compared with 0.3.5 on 2M reads from
 each run (8 RDBs x 250k), same configs: reads assigned +3.4 to +3.6 (PhiX ladders), +2.4 (R3),
-+13.1 (R4 10x Flex), +0.9 (8 bp EO pools), +0.2 (12 bp EO pool2); full reads up in every run.
++14.1 (R4 10x Flex), +0.9 (8 bp EO pools), +0.2 (12 bp EO pool2); full reads up in every run.
 Absent-control barcodes (EO pool2) gained no reads.
 
 ### Added
@@ -13,10 +13,13 @@ Absent-control barcodes (EO pool2) gained no reads.
   it is the only required 5' constant. `clipped_start` per sample.
 - `rescue_3p` (`[run]` and per structure, default `true`): reads with no 5' side are placed
   from the 3' adapter and assigned by the index after it, when that index names one sample.
-  `five_prime_missing` per sample.
+  `five_prime_missing` per sample. The index window between the adapter and P7 may be a
+  few bases off its length (SBX insertions and deletions).
 - Finer reasons for reads with no 5' side: `ends_in_5p_adapter`, `starts_in_insert`,
   `low_complexity` (and `no_structure` for the rest).
 - `index_mismatches` per sample in `demux_samples.tsv`.
+- Undetermined reads carry their reason on the read name (`@id:no_index_match`) and, when a
+  structure was found, the index windows read and the structure (`1:N:0:{i7}+{i5} st:NAME`).
 
 ### Changed
 - Indexes too similar for the allowed edits lower those samples' mismatches to

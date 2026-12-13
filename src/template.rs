@@ -274,7 +274,15 @@ impl Template {
         let required = self
             .five
             .iter()
-            .filter(|e| matches!(e, Element::Fixed { optional: false, .. }))
+            .filter(|e| {
+                matches!(
+                    e,
+                    Element::Fixed {
+                        optional: false,
+                        ..
+                    }
+                )
+            })
             .count();
         if required != 1 {
             return;
@@ -290,7 +298,9 @@ impl Template {
 
     /// Does the template carry an index after the insert (read even when the 5' end is lost)?
     pub fn has_three_index(&self) -> bool {
-        self.three.iter().any(|e| matches!(e, Element::Index { .. }))
+        self.three
+            .iter()
+            .any(|e| matches!(e, Element::Index { .. }))
     }
 
     /// Rules the matcher relies on.

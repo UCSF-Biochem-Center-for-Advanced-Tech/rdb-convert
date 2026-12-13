@@ -178,14 +178,20 @@ impl Pattern {
     pub fn prefix_match(&self, text: &[u8], k: u32) -> Option<(usize, u32)> {
         let n = text.len().min(self.m + k as usize);
         let mut best: Option<(u32, usize, usize)> = None;
-        Self::scan(&self.fwd, self.m, text[..n].iter().copied(), true, |j, d| {
-            let len = j + 1;
-            let key = (d, len.abs_diff(self.m));
-            if d <= k && best.is_none_or(|b| key < (b.0, b.1)) {
-                best = Some((d, key.1, len));
-            }
-            true
-        });
+        Self::scan(
+            &self.fwd,
+            self.m,
+            text[..n].iter().copied(),
+            true,
+            |j, d| {
+                let len = j + 1;
+                let key = (d, len.abs_diff(self.m));
+                if d <= k && best.is_none_or(|b| key < (b.0, b.1)) {
+                    best = Some((d, key.1, len));
+                }
+                true
+            },
+        );
         best.map(|(d, _, len)| (len, d))
     }
 

@@ -393,7 +393,41 @@ fn demux_read(
             stats.undetermined_too_short += 1;
             return (0, 1);
         }
-        push_record(&mut sc.raws[0], prefix, id, b"", b"", &sc.seq, &sc.qual);
+        // Why it is here (`:no_index_match`, ...), and the index windows read, bcl-convert
+        // style (`1:N:0:{i7}+{i5}`, N where a slot was not read), when a structure was found.
+        sc.rseq.clear();
+        sc.rseq.push(b':');
+        sc.rseq.extend_from_slice(call.reason.name().as_bytes());
+        sc.comment.clear();
+        if let Some(st) = call.structure {
+            sc.comment.extend_from_slice(b"1:N:0:");
+            for (n, k) in [1usize, 0].into_iter().enumerate() {
+                if n == 1 {
+                    sc.comment.push(b'+');
+                }
+                match call.idx[k].clone() {
+                    Some(r) => sc.comment.extend_from_slice(
+                        &sc.seq[r.start.min(sc.seq.len())..r.end.min(sc.seq.len())],
+                    ),
+                    None => sc.comment.push(b'N'),
+                }
+            }
+            sc.comment.extend_from_slice(b" st:");
+            sc.comment
+                .extend_from_slice(d.structures[st].name.as_bytes());
+            if call.reverse {
+                sc.comment.extend_from_slice(b":rev");
+            }
+        }
+        push_record(
+            &mut sc.raws[0],
+            prefix,
+            id,
+            &sc.rseq,
+            &sc.comment,
+            &sc.seq,
+            &sc.qual,
+        );
         sc.counts[0].0 += 1;
         sc.counts[0].1 += sc.seq.len() as u64;
         stats.undetermined_written += 1;
