@@ -147,6 +147,11 @@ Rules as built:
 - Full / partial: full if the 3' adapter is found after the insert start, or the read ends in
   at least `min_adapter_overlap` (6) bases of it (one mismatch per 10 bases), or a later
   constant (P7) is found. R3: ends in 1-4 adapter bases occur at chance rates, 6+ do not.
+  0.4.0: also the whole adapter ending the read (5 bases slack) with up to 30% edits. Libraries
+  with nothing added at the far end (oligo and amplicon pools) name their own last bases with
+  `{keep:NAME}`: full when the read ends with them, kept in the insert; reads of structures
+  with nothing after `[ins]` are *open* (full/partial unknowable; XOOS: partial). See README,
+  "Full, partial or open".
 - Error tolerance: SBX reads carry many errors in their first ~80 bases. At 10% of a constant's
   length, a third of R3 reads had no structure; 20% (5') / 15% (3') halved that.
 - Undetermined reads are written untrimmed, with reasons counted.

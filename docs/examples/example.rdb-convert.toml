@@ -13,6 +13,8 @@ partial_reads = "include"     # include | exclude | separate
 [constants]
 Amp_R1 = "CGCGTATCCCTTGGAGAACCACCTTGTTGG"
 Amp_3p = "GTTTAAGAGCTAAGCTGGAAACAGCCGGCCGC"
+Runway = "CAACAAT"
+Oligo_end = "GCGATAAAACTC"
 
 # A built-in structure, adjusted: molecules may be read from either end.
 [structures.TruSeq_dual]
@@ -21,6 +23,11 @@ strands = "both"
 # A custom structure: P5, an 8 bp i5, a custom primer, the insert, an optional 3' adapter.
 [structures.Amplicon_i5]
 template = "[lead:0-10] {P5} [i5:8] {Amp_R1} [ins] {Amp_3p}?"
+
+# An oligo pool: nothing is added at the far end, so the oligo's own last bases are found
+# (full = the read reached them) but kept in the insert. The 12 bp tag is removed.
+[structures.Oligo_pool]
+template = "[lead:0-10] {Runway~1} [i5:12] [ins] {keep:Oligo_end}?"
 
 # Dual-index RNA libraries (TruSeq UD-style indexes).
 [projects.Smith_RNA]
@@ -43,4 +50,13 @@ samples = [
   { id = "Guide_A", i5 = "TCGCCTTA" },
   { id = "Guide_B", i5 = "CTAGTACG" },
   { id = "Guide_C", i5 = "TTCTGCCT" },
+]
+
+# Synthetic oligos tagged with 12 bp barcodes.
+[projects.Oligo_test]
+structure = "Oligo_pool"
+i5_orientation = "as_written"
+samples = [
+  { id = "Oligo_01", i5 = "ACGTCAGTGCAT" },
+  { id = "Oligo_02", i5 = "TGCAGTCAACGT" },
 ]

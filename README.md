@@ -39,7 +39,15 @@ usual tools:
 - **Errors cluster at the start of the read.** The first ~80 bases, where the first adapter
   and index sit, carry many errors, including insertions and deletions.
 - **Not every read reaches the far end.** A read that stops inside the insert (*partial*)
-  only carries the first index.
+  only carries the first index. SBX reads that do reach it often carry 1-4 extra bases
+  (mostly A) after it, and some run on into a second molecule.
+
+**What the output keeps.** As with `bcl-convert`, the job is to (1) remove what was added to
+make the library sequenceable on this platform, (2) put each project and sample in its own
+files, (3) separate out the sample barcodes (UMIs and cell barcodes: not yet), and (4) leave
+the library itself, the insert, intact for downstream tools. A converted Illumina library
+loses its adapters at both ends; an oligo or amplicon pool, where nothing was added at the
+far end, keeps its own last bases and primers (`keep:` in the template).
 
 Roche's XOOS `demux` is built around native SBX adapter designs. It can be bent to some
 Illumina libraries with custom designs, but has no single-index simplex design, no
@@ -54,7 +62,7 @@ came from `bcl-convert`.
 - Without a config: converts every read to one FASTQ, like `bcl-convert` without a sample
   sheet.
 - With a run TOML: finds each read's structure, reads its indexes, assigns it to a sample,
-  classes it *full* or *partial*, trims it to the insert and writes
+  classes it *full*, *partial* or *open*, trims it to the insert and writes
   `<Project>/<Sample>_S<n>_L<lane>_SBX_001.fastq.gz`.
 - Built-in structures for TruSeq (dual/single), Nextera and TruSeq small RNA; custom
   structures, including the native SBX simplex layout (sample id on each side of the insert),
@@ -172,12 +180,13 @@ OUT/
   Reports/
     Demultiplex_Stats.csv     bcl-convert columns
     fastq_list.csv            bcl-convert columns
-    demux_samples.tsv         per sample: reads, full/partial, written, index mismatches,
-                              which index assigned the read, 3' adapter seen, mean insert
+    demux_samples.tsv         per sample: reads, full/partial/open, written, index
+                              mismatches, which index assigned the read, 3' adapter seen,
+                              mean insert, reads full only by the end rule
     undetermined.tsv          unassigned reads by reason
-    structures.tsv            reads per structure, full/partial, lead-length histogram,
+    structures.tsv            reads per structure, full/partial/open, lead-length histogram,
                               chance index matches per slot and whether the slot is dense
-    read_lengths.tsv          1 bp length histograms: raw and trimmed, full and partial
+    read_lengths.tsv          1 bp length histograms: raw and trimmed, full/partial/open
     index_orientation.tsv     how `auto` orientations were decided
     rdb_inputs.tsv            each input file: device, chunk, reads
     rdb_convert_info.tsv      run, software versions, lane and its source, options
@@ -189,7 +198,7 @@ Illumina has `R1`, so they are not mistaken for Illumina data while sample, S nu
 parse the usual way (`--illumina-names` gives `R1`). Files are BGZF (block gzip): any gzip
 reader works and `samtools fqidx` can index them.
 
-**Read names.** Roche's read id, with `:full` or `:partial` added to demultiplexed reads, and
+**Read names.** Roche's read id, with `:full`, `:partial` or `:open` added to demultiplexed reads, and
 the observed indexes as a bcl-convert-style comment (`N` for an index the read did not reach):
 
 ```
@@ -198,9 +207,16 @@ the observed indexes as a bcl-convert-style comment (`N` for an index the read d
 ```
 
 The class is part of the id (before the space), so aligners keep it in the BAM read name.
-*Full*: the read reaches the 3' adapter, so the whole insert is present. *Partial*: it stops
-inside the insert and was assigned on the index at the start of the read alone. With raw
-FASTQ input, the original first word of the name is kept and the same suffix added.
+
+- *Full*: the whole insert was seen. The read reaches the 3' adapter, or, for a library with
+  nothing added at its far end, the insert's own known last bases (`{keep:NAME}`).
+- *Partial*: the read stops inside the insert (it may have been assigned on the index at the
+  start of the read alone).
+- *Open*: the structure has nothing after `[ins]`, so whether the read reached the end of
+  the molecule cannot be known. Open reads are always written (`partial_reads` does not
+  apply). XOOS calls every read of such a design (`simplex-10x`) partial.
+
+With raw FASTQ input, the original first word of the name is kept and the same suffix added.
 
 ## The run TOML
 
@@ -216,7 +232,7 @@ One TOML per run, with four sections. Generate it with `sheet2toml`, or write it
 | `min_trimmed_length` | 0 | Drop assigned reads shorter than this after trimming |
 | `trim` | `true` | `false` writes whole reads instead of the insert. Default for every project; a structure's or project's own `trim` (or a 10x built-in's `false`) wins |
 | `partial_reads` | `"include"` | `include` (with the full reads), `exclude` (counted, not written), `separate` (`<Project>/partial/`) |
-| `min_adapter_overlap` | 6 | Bases of the 3' adapter needed at the end of a read to call it full |
+| `min_adapter_overlap` | 6 | Bases of the 3' adapter needed at the end of a read to call it full (not for `{keep:NAME}`: there the whole sequence must be seen) |
 | `max_index_chance` | 0.05 | An index slot is *dense* when more than this share of random windows lies within some sample's allowance (large sheets, short indexes). On a dense slot a call resting on one of a sample's two indexes needs it exact. `1.0` turns this off |
 | `rescue_3p` | `true` | Reads with no 5' side (they start inside the insert) are assigned by an index after the 3' adapter, e.g. i7. Default for every structure |
 
@@ -249,6 +265,8 @@ A read structure: the elements of a molecule in the order they are read, as a te
 | `({A}\|{B})` | One of several constants (e.g. libraries with different 3' adapters) |
 | `[i5:N]`, `[i7:N]` | An index of N bases (4-24); `[i5:*]` takes the project's index length |
 | `[ins]` | The insert: what is written to the FASTQ. Exactly one |
+| `[keep:i5:N]` | Right before `[ins]` only: an index that identifies the read but is part of the library (an amplicon's forward primer). Matched like any index; written as part of the insert |
+| `{keep:NAME}` | As the only element after `[ins]`: the library's own last bases (an oligo's end, an amplicon's reverse primer), found to call the read full but written as part of the insert. `?` and `~K` work as usual. Not with `strands = "both"` |
 
 Elements before `[ins]` are the 5' side (found in narrow windows from the read start). After
 `[ins]` comes the 3' adapter (searched along the insert), optionally preceded by indexes that
@@ -257,6 +275,14 @@ sit directly against the insert; those are placed back from the adapter. Example
 ```
 [lead:0-10] {P5} [i5:10] {TruSeqR1} [ins] {TruSeqR2} [i7:10] {P7rc}?   # Illumina dual index
 [lead:0-10] {Start} [i5:12] [ins] [i7:12] {End}?                       # native SBX simplex
+```
+
+Oligo and amplicon pools, where nothing was added at the far end:
+
+```
+[lead:0-10] {EO_runway} [i5:12] [ins] {keep:Template_end}?             # EO oligos, 12 bp tag
+[lead:0-10] {Runway~1} [keep:i5:12] [ins] {keep:PhiX_end}?             # PhiX amplicons
+[lead:0-10] {Runway} [i5:8] [ins]                                      # far end unknown: open
 ```
 
 For a native SBX simplex library, define the start and end adapters in `[constants]` and
@@ -330,8 +356,8 @@ EO pool2 +2.2 points, of which roughly 1%, 2%, (not measured) and 8% junk.
 ## Example
 
 [`docs/examples/example.rdb-convert.toml`](docs/examples/example.rdb-convert.toml): a dual-index
-RNA project on a built-in structure read from either end, and single-index amplicons on a
-custom structure.
+RNA project on a built-in structure read from either end, single-index amplicons on a
+custom structure, and an oligo pool that keeps its own last bases.
 
 ```toml
 [run]
@@ -345,6 +371,8 @@ partial_reads = "include"     # include | exclude | separate
 [constants]
 Amp_R1 = "CGCGTATCCCTTGGAGAACCACCTTGTTGG"
 Amp_3p = "GTTTAAGAGCTAAGCTGGAAACAGCCGGCCGC"
+Runway = "CAACAAT"
+Oligo_end = "GCGATAAAACTC"
 
 # A built-in structure, adjusted: molecules may be read from either end.
 [structures.TruSeq_dual]
@@ -353,6 +381,11 @@ strands = "both"
 # A custom structure: P5, an 8 bp i5, a custom primer, the insert, an optional 3' adapter.
 [structures.Amplicon_i5]
 template = "[lead:0-10] {P5} [i5:8] {Amp_R1} [ins] {Amp_3p}?"
+
+# An oligo pool: nothing is added at the far end, so the oligo's own last bases are found
+# (full = the read reached them) but kept in the insert. The 12 bp tag is removed.
+[structures.Oligo_pool]
+template = "[lead:0-10] {Runway~1} [i5:12] [ins] {keep:Oligo_end}?"
 
 # Dual-index RNA libraries (TruSeq UD-style indexes).
 [projects.Smith_RNA]
@@ -375,6 +408,15 @@ samples = [
   { id = "Guide_A", i5 = "TCGCCTTA" },
   { id = "Guide_B", i5 = "CTAGTACG" },
   { id = "Guide_C", i5 = "TTCTGCCT" },
+]
+
+# Synthetic oligos tagged with 12 bp barcodes.
+[projects.Oligo_test]
+structure = "Oligo_pool"
+i5_orientation = "as_written"
+samples = [
+  { id = "Oligo_01", i5 = "ACGTCAGTGCAT" },
+  { id = "Oligo_02", i5 = "TGCAGTCAACGT" },
 ]
 ```
 
@@ -438,9 +480,22 @@ i5-only CRISPR screen on one run):
    conflicts from 85,149 to 19,020; the price is the one-index reads with an edit (there
    about 92% right), which go to Undetermined as `index_missing`. Typical sheets (CAT02's 14
    libraries: 0.4%; R3's Liu i5-only set: 3.4%) are not dense and unchanged.
-4. **Full or partial, and trimming.** The 3' adapter is searched along the insert (or a
-   prefix of it at the very end of the read). Found: the read is *full*, trimmed to the
-   insert. Not found: *partial*, kept to the end of the read.
+4. **Full, partial or open, and trimming.** A match that cuts the read must be exact enough
+   to place the cut; one that only labels the read may be looser.
+   - **3' adapter** (`{NAME}`): searched along the insert at `error_rate_3p` (15%); found,
+     the read is *full* and cut where the adapter starts. Failing that, the whole adapter
+     ending the read (followed by at most 5 bases) with up to 30% edits; then a prefix of at
+     least `min_adapter_overlap` bases at the very end; then a later constant (P7). A looser
+     search along the whole insert was tried and rejected: at 22% it cut real EO inserts at
+     chance matches. Not found: *partial*, kept to the end of the read.
+   - **Kept end** (`{keep:NAME}`): the read ends with it (at most 5 bases after it, up to 30%
+     edits): *full*, nothing cut. Found inside the read at the strict rate: the read ran on
+     into another molecule (SBX chimeras: oligo end, a few bases, the next runway): *full*,
+     cut right after it. Otherwise *partial*, including a read that shows only the first
+     bases of the end: the insert was not seen whole.
+   - **Nothing after `[ins]`**: *open*.
+   `full_end_anchored` in `demux_samples.tsv` counts reads full only through the looser end
+   rule (0.4-2.5% of reads on the nine test runs).
 5. **Why not assigned.** Every Undetermined read gets a reason (`undetermined.tsv`, and on
    the read name in `Undetermined_*.fastq.gz`: `@id:no_index_match 1:N:0:{i7}+{i5} st:NAME`,
    with the index windows read when a structure was found).
