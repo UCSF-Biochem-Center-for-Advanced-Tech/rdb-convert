@@ -650,38 +650,37 @@ impl Design {
                     (Some(x), Some(y)) => Some(edit_distance(x, y, cap)),
                     _ => None,
                 };
-            loop {
-                let mut changed = false;
-                for (n, &a) in st.samples.iter().enumerate() {
-                    for &b in &st.samples[n + 1..] {
-                        let (sa, sb) = (&samples[a], &samples[b]);
-                        let cap = sa.mismatches + sb.mismatches;
-                        let used: Vec<usize> = (0..2).filter(|&k| sa.index[k].is_some()).collect();
-                        let ds: Vec<Option<u32>> =
-                            used.iter().map(|&k| dist(sa, sb, k, cap)).collect();
-                        if !ds.iter().all(|d| d.is_some_and(|d| d <= cap)) {
-                            continue;
-                        }
-                        let far = ds.iter().flatten().copied().max().unwrap_or(0);
-                        ensure!(
-                            far > 0,
-                            "samples {} and {} (structure {}) have the same indexes",
-                            sa.id,
-                            sb.id,
-                            st.name
-                        );
-                        let m = (far - 1) / 2;
-                        for x in [a, b] {
-                            if samples[x].mismatches > m {
-                                samples[x].mismatches = m;
-                                changed = true;
-                            }
-                        }
+            // Each sample: floor((d - 1) / 2), d its distance to the nearest other sample (the
+            // larger over the index slots both have; a slot only one of them has tells them
+            // apart). Symmetric, so a read of either with that many errors never comes closer
+            // to the other; computed from the sheet alone, so the order of samples is moot.
+            let cap = 2 * MAX_INDEX_MISMATCHES + 1;
+            let mut limit: Vec<u32> = st.samples.iter().map(|&a| samples[a].mismatches).collect();
+            for (n, &a) in st.samples.iter().enumerate() {
+                for (o, &b) in st.samples.iter().enumerate().skip(n + 1) {
+                    let (sa, sb) = (&samples[a], &samples[b]);
+                    let used: Vec<usize> = (0..2)
+                        .filter(|&k| sa.index[k].is_some() || sb.index[k].is_some())
+                        .collect();
+                    let ds: Vec<Option<u32>> = used.iter().map(|&k| dist(sa, sb, k, cap)).collect();
+                    if ds.iter().any(|d| d.is_none()) {
+                        continue; // one has an index the other lacks
                     }
+                    let far = ds.iter().flatten().copied().max().unwrap_or(0);
+                    ensure!(
+                        far > 0,
+                        "samples {} and {} (structure {}) have the same indexes",
+                        sa.id,
+                        sb.id,
+                        st.name
+                    );
+                    let m = (far - 1) / 2;
+                    limit[n] = limit[n].min(m);
+                    limit[o] = limit[o].min(m);
                 }
-                if !changed {
-                    break;
-                }
+            }
+            for (n, &a) in st.samples.iter().enumerate() {
+                samples[a].mismatches = limit[n];
             }
             // One line per project whose samples did not all get its index_mismatches.
             for (pi, p) in projects.iter().enumerate() {
@@ -825,6 +824,17 @@ mod tests {
                 .samples
                 .iter()
                 .all(|s| s.mismatches == 2)
+        );
+        // Symmetric and order-free: c is 2 edits from b, which is 1 edit from a. A read of b
+        // with one error can sit 1 edit from c, so c gets 0 too (not 1 because b is at 0).
+        let chain = with(
+            "[projects.A]\nstructure = \"S\"\nindex_mismatches = 1\nsamples = [{ id = \"a\", i5 = \"ACGTACGT\" }, { id = \"b\", i5 = \"ACGTACGA\" }, { id = \"c\", i5 = \"ACGTCCTA\" }]",
+        );
+        let d = Design::parse(&chain, p).unwrap();
+        assert!(
+            d.samples.iter().all(|s| s.mismatches == 0),
+            "{:?}",
+            d.samples.iter().map(|s| s.mismatches).collect::<Vec<_>>()
         );
         let three = ok.replace(
             "structure = \"S\"",
