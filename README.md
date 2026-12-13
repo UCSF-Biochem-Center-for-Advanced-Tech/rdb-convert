@@ -304,7 +304,7 @@ A project (output folder) and its samples. All samples of a project share one st
 |---|---|---|
 | `structure` | | A `[structures]` name or a built-in |
 | `i5_orientation`, `i7_orientation` | `"as_written"` | How the sheet writes each index relative to the read: `as_written`, `revcomp`, or `auto` (decided from the first `--orientation-reads` reads; needs 100+ matching reads and 5x the other way, else it stops and asks) |
-| `index_mismatches` | 1 | Edits allowed per index (insertions and deletions included) |
+| `index_mismatches` | 2 | Most edits allowed per index (insertions and deletions included), 0-2. Each sample gets the most its sheet allows up to this (see below) |
 | `index_required` | `"unique"` | `unique`: one index that identifies the sample on its own is enough; an index matching no sample is ignored; one matching another sample is a conflict. `unique_strict`: every index read must match. `all`: every index the sample has must be read and match. `i5` / `i7`: only that index is used |
 | `partial_reads` | `[run]` value | Per project |
 | `trim` | structure's value | Per project, e.g. whole reads for a 10x project and trimmed inserts for the rest of the run |
@@ -314,11 +314,13 @@ Sample fields: `id` (file name), `name` (reported; defaults to `id`), `i5` / `i7
 sample sheet; at least one), `adapter_3p` (the constant this sample's 3' adapter should be,
 when the template allows several: reads with another are counted in `demux_samples.tsv`).
 
-Samples whose indexes are too similar to tell apart with the allowed edits get fewer: both
-drop to floor((d - 1) / 2) edits, d being the larger distance over the indexes they have, and
-a note is printed (the per-sample value is in `demux_samples.tsv`, `index_mismatches`). So one
-close pair no longer forces the whole sheet to 0: on the 8 bp EO pools, 12 tags keep 1
-mismatch and the 12 with a neighbour 2 edits away get 0. Identical indexes are refused.
+Each sample gets floor((d - 1) / 2) edits per index, at most `index_mismatches` (default 2):
+d is its distance to the nearest other sample of the structure (the larger over the index
+slots they share). So a read of either sample with that many errors never comes closer to the
+other. One close pair no longer forces the whole sheet down: on the 8 bp EO pools 12 tags get
+1 and the 12 with a neighbour 2 edits away get 0; 10 bp dual indexes far apart get 2. A note
+lists the spread per project, and `demux_samples.tsv` has each sample's value. Identical
+indexes are refused.
 
 ## Example
 

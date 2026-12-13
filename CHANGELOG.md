@@ -22,11 +22,12 @@ Absent-control barcodes (EO pool2) gained no reads.
   structure was found, the index windows read and the structure (`1:N:0:{i7}+{i5} st:NAME`).
 
 ### Changed
-- Indexes too similar for the allowed edits lower those samples' mismatches to
-  floor((d - 1) / 2) (with a note) instead of refusing the sheet. The 8 bp EO pools can now
-  use `index_mismatches = 1`: with a wider lead (`[lead:0-40]`) and 3 edits on the tail
-  constant, assigned reads rise from 20.5 to 27.8% (10-27), 19.3 to 26.1% (11-04), 21.7 to
-  29.4% (11-09).
+- `index_mismatches` now defaults to 2 and may be 0-2: each sample gets floor((d - 1) / 2)
+  edits, d its distance to the nearest other sample, up to that value (one note per project
+  lists the spread), instead of one value for the sheet or refusing it. R4 83.5 -> 84.4%, R3
+  85.4 -> 85.9%, PhiX ladders +0.5 to +0.6 points (13 of 17 primers get 2). The 8 bp EO pools
+  (12 tags at 1, 12 at 0) with a wider lead (`[lead:0-40]`) and 3 edits on the tail constant:
+  20.5 -> 26.8% (10-27), 19.3 -> 25.1% (11-04), 21.7 -> 28.5% (11-09).
 - The dense-slot rule (0.3.6) applies only to samples with two indexes: on single-index
   sheets every call rests on one index by design. Without this 12.5% of EO pool2 12-09
   reads (1-2 mismatches, barcodes 5+ apart, slot chance 6.7%) went to `index_missing`.
