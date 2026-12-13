@@ -29,6 +29,11 @@ itself intact. Tested on 2M reads from each of the nine SBX runs: no read change
   reads). Full reads +0.1 to +3.0 points (8 bp EO pools most); raising `error_rate_3p` to
   0.22 everywhere instead was tested and rejected: it cut real EO inserts at chance matches.
 
+### Known
+- Chimeric reads (two products joined end to start) are neither split nor flagged: 4.9-5.6%
+  of reads on the 8 bp EO pools (empty first unit), 0.1% on EO pool2, 0.03-0.04% on R3/R4,
+  none on PhiX. See README, Limitations; to watch on new library types.
+
 ### Changed
 - Full now means the whole insert was seen: the read reaches the 3' adapter or the kept end.
 - For EO and PhiX pools, `keep:` templates are the recommended form (EO pool2: 60 -> 72 bp full inserts with the

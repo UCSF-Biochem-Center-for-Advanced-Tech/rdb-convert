@@ -536,6 +536,16 @@ Details in [`docs/design.md`](docs/design.md); RDB format notes in
   so single-cell output needs a barcode-aware step that tolerates indels (e.g. morselle).
 - Combinatorial sheets (samples sharing an index) need reads that reach both indexes;
   partial reads of such samples go to Undetermined.
+- **Chimeric reads are not split or flagged** (to watch on new library types). Some SBX reads
+  are two products joined end to start: the first molecule's end, 1-4 extra bases (mostly A),
+  then a second runway, tag and insert. The read is assigned by the first unit and, when the
+  first unit's end is found, cut after it; the second unit is dropped. Measured on 500k raw
+  reads per run (2026-12-13): 8 bp EO pools 4.9-5.6% of all reads (the first unit is almost
+  always an empty oligo, runway + tag + end, so the written read is just the end; the second
+  unit has another tag in 92%); 12 bp EO pool2 0.1%; converted Illumina libraries (R3, R4)
+  0.03-0.04%; PhiX amplicons none. Look for them on each new library type (a second runway or
+  P5 well after the read start); splitting them into their own reads is possible if they
+  matter.
 
 ## Licensing
 

@@ -251,3 +251,19 @@ the same swaps undetected: about 0.6% of them, 0.2% of all reads.
 No-structure reads (12.1% before these changes), 1-in-60 sample: 27% under 60 bp, 41% with
 no library constant, 13% with only the 3' constants, ~8% with one 5' constant intact, ~13%
 recovered by the 30% rate. With both changes no_structure is 8.0%.
+
+## Chimeric reads (2026-12-13)
+
+500k raw reads per run, searched for a second read start (runway, or P5 for converted
+Illumina libraries) at least 15 bases after the opening one; mismatch-only matching, so the
+counts are lower bounds. Second starts: 8 bp EO pools 21.6-24.7% of reads with an opening
+runway (4.9-5.6% of all reads), EO pool2 0.29-0.33%, R3/R4 0.04-0.06%, PhiX ladders none
+(apparent hits at read position 59-60 are a CAACAAT in the PhiX genome at base 952). The
+junction is the first molecule's end, 1-4 extra bases (mostly A: AT, AA, AAT, ATC, the same
+bases seen after the end of ordinary full reads), then the next runway; in R3/R4, P7 then
+about 9 bases (A-rich + CAACAAT) then P5. On the 8 bp EO pools about 95% of first units are
+empty oligos (runway + tag + P5_tail, no insert) and 92% of second units carry another tag;
+on EO pool2 the first unit is a whole oligo. The reads cannot tell template jumping from
+joined products. Left as is in 0.4.0 (assigned by the first unit, cut after it); keep
+checking new library types. Scripts and per-run output:
+`cat_roche/rdb-convert-notes/chimeras_2026-12-13/`.
