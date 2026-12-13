@@ -141,6 +141,11 @@ struct Three {
     alt: Option<u8>,
     /// Only a prefix of the 3' adapter, at the very end of the read.
     tail_only: bool,
+    /// The whole 3' adapter, ending the read, found with the looser END_RATE_3P.
+    end_anchored: bool,
+    /// The template has nothing after the insert: whether the read reached the end of the
+    /// molecule cannot be known.
+    open: bool,
 }
 
 /// What happened to one read.
@@ -168,6 +173,23 @@ pub struct Call {
     /// No 5' side at all: the read starts inside the insert, and was placed from its 3'
     /// adapter and assigned by the index after it (`rescue_3p`).
     pub five_missing: bool,
+    /// Full only by the 3' adapter ending the read with more edits (`END_RATE_3P`).
+    pub end_anchored: bool,
+    /// Nothing after the insert in the template: neither full nor partial.
+    pub open: bool,
+}
+
+impl Call {
+    /// Read class: 0 partial, 1 full, 2 open.
+    pub fn class(&self) -> usize {
+        if self.full {
+            1
+        } else if self.open {
+            2
+        } else {
+            0
+        }
+    }
 }
 
 fn find_alts(
@@ -366,11 +388,18 @@ fn parse_five_skipping(t: &Template, read: &[u8], skip: Option<usize>, clip: boo
             return None;
         }
         f.idx[s] = Some(cur..cur + n);
-        cur += n;
+        if !t.keep_five {
+            cur += n;
+        }
     }
     f.insert_start = cur;
     Some(f)
 }
+
+/// Edits allowed, as a fraction of its length, for a 3' adapter that ends the read (see
+/// `parse_three`), and how many bases may follow it.
+const END_RATE_3P: f64 = 0.3;
+const END_SLACK: usize = 5;
 
 fn parse_three(t: &Template, read: &[u8], start: usize, min_overlap: usize) -> Three {
     let len = read.len();
@@ -380,7 +409,7 @@ fn parse_three(t: &Template, read: &[u8], start: usize, min_overlap: usize) -> T
         ..Default::default()
     };
     let Some((p, pre)) = t.three_anchor() else {
-        th.full = true; // no 3' element: nothing to tell full from partial
+        th.open = true; // no 3' element: nothing tells full from partial
         return th;
     };
     let Element::Fixed { alts, .. } = &t.three[p] else {
@@ -399,14 +428,52 @@ fn parse_three(t: &Template, read: &[u8], start: usize, min_overlap: usize) -> T
         }
     };
     // 1. The 3' adapter itself, anywhere after the insert start.
+    // A kept terminal sequence (`{keep:NAME}`) is the template's own end and stays in the
+    // insert. Found inside the read with the strict allowance, the read ran on into another
+    // molecule (SBX chimeras: oligo end, a few bases, the next runway): cut after it. At the
+    // read end (step 1b) it only labels the read, so the looser END_RATE_3P (or `~K`) applies
+    // and nothing is cut.
+    let keep = t.keep_three;
     if let Some((h, alt)) = find_alts(alts, read, start, len) {
-        place(&mut th, h.start);
+        place(&mut th, if keep { h.end } else { h.start });
         th.full = true;
         th.alt = Some(alt);
         walk_after(t, p, read, h.end, &mut th);
         return th;
     }
-    // 2. A prefix of it at the very end of the read.
+    // 1b. The whole adapter ending the read (within END_SLACK bases), where full reads of
+    // short templates end: more edits allowed there (END_RATE_3P) than along the insert,
+    // where a loose search cuts real inserts at chance matches. Not for `{NAME~K}`.
+    let mut end_best: Option<(crate::align::Hit, u8)> = None;
+    for (i, a) in alts.iter().enumerate() {
+        let k = match (keep, a.fixed_k) {
+            (true, Some(k)) => k,
+            (false, Some(_)) => continue,
+            _ => (a.pattern.len() as f64 * END_RATE_3P) as u32,
+        };
+        if let Some(mut h) = a.pattern.suffix_match(&read[start..], k, END_SLACK) {
+            h.start += start;
+            h.end += start;
+            if end_best.as_ref().is_none_or(|(b, _)| h.edits < b.edits) {
+                end_best = Some((h, i as u8));
+            }
+        }
+    }
+    if let Some((h, alt)) = end_best {
+        // Kept: the insert runs to the read end (the few bases after it included).
+        place(&mut th, if keep { len } else { h.start });
+        th.full = true;
+        th.alt = Some(alt);
+        // Counted when the looser allowance was needed.
+        th.end_anchored = h.edits > alts[alt as usize].max_edits;
+        walk_after(t, p, read, h.end, &mut th);
+        return th;
+    }
+    // 2. A prefix of it at the very end of the read (an adapter only: a kept terminal
+    // sequence seen in part means the insert was not seen whole).
+    if keep {
+        return th;
+    }
     let tail = &read[start..];
     let mut best: Option<(usize, u8)> = None;
     for (i, a) in alts.iter().enumerate() {
@@ -914,6 +981,8 @@ impl Demuxer {
             one_landmark: false,
             clipped: false,
             five_missing: false,
+            end_anchored: false,
+            open: false,
         };
         let cands = self.locate(read);
         if cands.is_empty() {
@@ -950,6 +1019,8 @@ impl Demuxer {
                     one_landmark: five.one_landmark,
                     clipped: five.clipped,
                     five_missing: false,
+                    end_anchored: three.end_anchored,
+                    open: three.open,
                 }
             })
             .collect();
@@ -1025,6 +1096,8 @@ impl Demuxer {
                         one_landmark: false,
                         clipped: false,
                         five_missing: true,
+                        end_anchored: th.end_anchored,
+                        open: false,
                     });
                 }
             }
@@ -1210,6 +1283,8 @@ pub struct SampleStats {
     pub reads: u64,
     pub full: u64,
     pub partial: u64,
+    /// Template with nothing after the insert: neither full nor partial.
+    pub open: u64,
     pub written: u64,
     pub written_bases: u64,
     pub too_short: u64,
@@ -1230,6 +1305,8 @@ pub struct SampleStats {
     pub clipped: u64,
     /// Reads with no 5' side, assigned by the index after the 3' adapter.
     pub five_missing: u64,
+    /// Full reads whose 3' adapter ends the read with more edits than along the insert.
+    pub end_anchored: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1239,6 +1316,7 @@ pub struct StructureStats {
     pub assigned: u64,
     pub full: u64,
     pub partial: u64,
+    pub open: u64,
     pub reverse: u64,
     pub lead: [u64; LEAD_BINS + 1],
 }
@@ -1247,9 +1325,9 @@ pub struct StructureStats {
 #[derive(Debug, Clone, Default)]
 pub struct LenHist {
     /// Length as sequenced.
-    pub raw: [Vec<u64>; 2],
+    pub raw: [Vec<u64>; 3],
     /// Insert length (what is written when trimming).
-    pub trimmed: [Vec<u64>; 2],
+    pub trimmed: [Vec<u64>; 3],
 }
 
 fn bump(v: &mut Vec<u64>, len: usize) {
@@ -1294,6 +1372,7 @@ impl DemuxStats {
             a.reads += b.reads;
             a.full += b.full;
             a.partial += b.partial;
+            a.open += b.open;
             a.written += b.written;
             a.written_bases += b.written_bases;
             a.too_short += b.too_short;
@@ -1310,19 +1389,21 @@ impl DemuxStats {
             a.reverse += b.reverse;
             a.clipped += b.clipped;
             a.five_missing += b.five_missing;
+            a.end_anchored += b.end_anchored;
         }
         for (a, b) in self.structures.iter_mut().zip(&o.structures) {
             a.reads += b.reads;
             a.assigned += b.assigned;
             a.full += b.full;
             a.partial += b.partial;
+            a.open += b.open;
             a.reverse += b.reverse;
             for (x, y) in a.lead.iter_mut().zip(&b.lead) {
                 *x += y;
             }
         }
         for (a, b) in self.lengths.iter_mut().zip(&o.lengths) {
-            for k in 0..2 {
+            for k in 0..3 {
                 add_into(&mut a.raw[k], &b.raw[k]);
                 add_into(&mut a.trimmed[k], &b.trimmed[k]);
             }
@@ -1339,8 +1420,8 @@ impl DemuxStats {
         match c.sample {
             Some(si) => {
                 let h = &mut self.lengths[si];
-                bump(&mut h.raw[c.full as usize], read_len);
-                bump(&mut h.trimmed[c.full as usize], c.insert.len());
+                bump(&mut h.raw[c.class()], read_len);
+                bump(&mut h.trimmed[c.class()], c.insert.len());
             }
             None => bump(&mut self.lengths[d.samples.len()].raw[0], read_len),
         }
@@ -1349,10 +1430,10 @@ impl DemuxStats {
         if let Some(st) = c.structure {
             let s = &mut self.structures[st];
             s.reads += 1;
-            if c.full {
-                s.full += 1;
-            } else {
-                s.partial += 1;
+            match c.class() {
+                1 => s.full += 1,
+                2 => s.open += 1,
+                _ => s.partial += 1,
             }
             s.lead[c.lead.min(LEAD_BINS)] += 1;
             s.reverse += c.reverse as u64;
@@ -1363,10 +1444,10 @@ impl DemuxStats {
             }
             let s = &mut self.samples[si];
             s.reads += 1;
-            if c.full {
-                s.full += 1;
-            } else {
-                s.partial += 1;
+            match c.class() {
+                1 => s.full += 1,
+                2 => s.open += 1,
+                _ => s.partial += 1,
             }
             match c.dist {
                 0 => s.perfect += 1,
@@ -1401,6 +1482,7 @@ impl DemuxStats {
             s.reverse += c.reverse as u64;
             s.clipped += c.clipped as u64;
             s.five_missing += c.five_missing as u64;
+            s.end_anchored += c.end_anchored as u64;
         }
     }
 }
@@ -1439,6 +1521,85 @@ mod tests {
         assert_eq!(c.lead, 6);
         assert_eq!(c.used, [true, true]);
         assert_eq!(c.dist, 0);
+    }
+
+    /// `[keep:i5:N]` and `{keep:NAME}`: an amplicon's primers or an oligo's own end are found
+    /// (identify the read, make it full) but stay in the insert. With nothing after the
+    /// insert the read is open: neither full nor partial.
+    #[test]
+    fn kept_primers_and_terminal_sequences_stay_in_the_insert() {
+        let mut c = crate::template::builtin_constants();
+        c.insert("Runway".into(), "CAACAAT".into());
+        c.insert("End".into(), "GCGATAAAACTC".into());
+        let rates = crate::template::ErrorRates::default();
+        let t = Template::parse(
+            "[lead:0-10] {Runway} [keep:i5:12] [ins] {keep:End}?",
+            &c,
+            rates,
+        )
+        .unwrap();
+        let (primer, body, end) = ("ACGTTGCAAGCT", "TTGGCCAATTGGCCAAGGTTACCAGT", "GCGATAAAACTC");
+        let read = format!("CAACAAT{primer}{body}{end}");
+        let f = parse_five(&t, read.as_bytes()).unwrap();
+        assert_eq!(f.idx[0], Some(7..19));
+        let th = parse_three(&t, read.as_bytes(), f.insert_start, 6);
+        assert!(th.full && !th.open);
+        assert_eq!(
+            &read[f.insert_start..th.insert_end],
+            format!("{primer}{body}{end}")
+        );
+        // Three errors in the 12-base end (over the 15% for adapters): still full, nothing cut.
+        let damaged = format!("CAACAAT{primer}{body}GCcATAtAAgTC");
+        let th = parse_three(&t, damaged.as_bytes(), f.insert_start, 6);
+        assert!(th.full && th.end_anchored && th.insert_end == damaged.len());
+        // The read runs on into another molecule: full, cut right after the end.
+        let more = format!("{read}ATCAACAATTGACTACGCGT");
+        let th = parse_three(&t, more.as_bytes(), f.insert_start, 6);
+        assert!(th.full && th.insert_end == read.len());
+        // A damaged end inside the read is not trusted as a cut: partial, uncut.
+        let more = format!("{damaged}ATCAACAATTGACTACGCGT");
+        let th = parse_three(&t, more.as_bytes(), f.insert_start, 6);
+        assert!(!th.full && th.insert_end == more.len());
+        // Only part of the end seen: the insert was not seen whole.
+        let short = &read[..read.len() - 5];
+        let th = parse_three(&t, short.as_bytes(), f.insert_start, 6);
+        assert!(!th.full && !th.open && th.insert_end == short.len());
+        // Nothing after the insert: open.
+        let t = Template::parse("{Runway} [i5:12] [ins]", &c, rates).unwrap();
+        let th = parse_three(&t, read.as_bytes(), 19, 6);
+        assert!(th.open && !th.full && th.insert_end == read.len());
+        // keep: only right before [ins] (an index) or as the only element after it.
+        assert!(Template::parse("{keep:Runway} [i5:12] [ins]", &c, rates).is_err());
+        assert!(Template::parse("{Runway} [i5:12] [ins] {keep:End} {P7rc}", &c, rates).is_err());
+        assert!(
+            Template::parse("{Runway} [i5:12] [ins] {keep:End}", &c, rates)
+                .unwrap()
+                .reversed()
+                .is_err()
+        );
+    }
+
+    /// A 3' adapter ending the read may carry more edits (END_RATE_3P) than one followed by
+    /// more of the read (error_rate_3p), so damaged ends still make full reads without a
+    /// looser search cutting inserts at chance matches.
+    #[test]
+    fn adapter_ending_the_read_takes_more_edits() {
+        let dm = Demuxer::new(design());
+        // Six substitutions in the 33-base adapter: over 15% (4), within 30% (9).
+        let mut bad = SRNA.as_bytes().to_vec();
+        for i in [2, 7, 12, 17, 22, 27] {
+            bad[i] = if bad[i] == b'A' { b'C' } else { b'A' };
+        }
+        let bad = String::from_utf8(bad).unwrap();
+        let read = format!("CAACAA{P5}TGTTATCGTT{R1}{INSERT}{bad}");
+        let c = dm.classify(read.as_bytes());
+        assert_eq!(c.reason, Reason::Assigned);
+        assert!(c.full && c.end_anchored);
+        assert_eq!(&read[c.insert.clone()], INSERT);
+        // The same adapter with more read after it: not accepted, the read is partial.
+        let read = format!("{read}CCTTAGGACTTGACCAGTTCAGGTACAAGT");
+        let c = dm.classify(read.as_bytes());
+        assert!(!c.full && !c.end_anchored);
     }
 
     /// On a dense index slot a call resting on one index needs it exact; both indexes

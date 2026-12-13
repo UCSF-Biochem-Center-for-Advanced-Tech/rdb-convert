@@ -108,6 +108,13 @@ pub struct Template {
     /// Elements after the insert.
     pub three: Vec<Element>,
     pub rates: ErrorRates,
+    /// `[keep:i5:N]` right before `[ins]`: the index identifies the read but is part of the
+    /// insert (an amplicon's primer), so the insert starts where it starts.
+    pub keep_five: bool,
+    /// `{keep:NAME}` as the only element after `[ins]`: the template's own last bases (an
+    /// oligo's end, an amplicon's reverse primer). Finding it makes the read full, and it
+    /// stays in the insert. Nothing after `[ins]` at all: reads are `open` (end unknowable).
+    pub keep_three: bool,
 }
 
 impl Template {
@@ -153,7 +160,24 @@ impl Template {
         let mut three = Vec::new();
         let mut seen_insert = false;
         let rate = |three: bool| if three { rates.three } else { rates.five };
-        for (n, tok) in text.split_whitespace().enumerate() {
+        let (mut keep_five_at, mut keep_three_at) = (None, None);
+        for (n, word) in text.split_whitespace().enumerate() {
+            // `[keep:..]` / `{keep:..}`: found but left in the insert.
+            let (owned, keep) = if let Some(r) = word.strip_prefix("[keep:") {
+                (format!("[{r}"), true)
+            } else if let Some(r) = word.strip_prefix("{keep:") {
+                (format!("{{{r}"), true)
+            } else {
+                (word.to_string(), false)
+            };
+            if keep {
+                if seen_insert {
+                    keep_three_at = Some(three.len());
+                } else {
+                    keep_five_at = Some(five.len());
+                }
+            }
+            let tok = owned.as_str();
             let (tok, optional) = match tok.strip_suffix('?') {
                 Some(t) => (t, true),
                 None => (tok, false),
@@ -191,11 +215,25 @@ impl Template {
             }
         }
         ensure!(seen_insert, "template has no [ins]");
+        if let Some(p) = keep_five_at {
+            ensure!(
+                p + 1 == five.len() && matches!(five[p], Element::Index { .. }),
+                "[keep:..] before [ins] must be an index right before [ins] ([keep:i5:N] [ins])"
+            );
+        }
+        if let Some(p) = keep_three_at {
+            ensure!(
+                p == 0 && three.len() == 1 && matches!(three[0], Element::Fixed { .. }),
+                "{{keep:..}} after [ins] must be the only element after it ([ins] {{keep:NAME}})"
+            );
+        }
         let mut t = Template {
             text: text.to_string(),
             five,
             three,
             rates,
+            keep_five: keep_five_at.is_some(),
+            keep_three: keep_three_at.is_some(),
         };
         t.check()?;
         t.prepare_clips();
@@ -255,11 +293,17 @@ impl Template {
         let mut words: Vec<String> = five.iter().map(render).collect();
         words.push("[ins]".into());
         words.extend(three.iter().map(render));
+        ensure!(
+            !self.keep_five && !self.keep_three,
+            "keep: elements need strands = \"forward\""
+        );
         let mut t = Template {
             text: words.join(" "),
             five,
             three,
             rates: self.rates,
+            keep_five: false,
+            keep_three: false,
         };
         t.check()
             .with_context(|| format!("reversed template {}", t.text))?;

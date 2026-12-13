@@ -296,7 +296,7 @@ struct ChunkOut {
 }
 
 /// `suffix` goes on the read id itself (before the space), so aligners keep it in the
-/// read name: `:full` / `:partial` for demultiplexed reads.
+/// read name: `:full` / `:partial` / `:open` for demultiplexed reads.
 fn push_record(
     raw: &mut Vec<u8>,
     prefix: &str,
@@ -444,7 +444,8 @@ fn demux_read(
         ss.too_short += 1;
         return (0, 1);
     }
-    let bin = if call.full {
+    // Open reads (nothing after the insert in the template) cannot be judged partial.
+    let bin = if call.full || call.open {
         plan.bin_main[si]
     } else {
         match s.partial_reads {
@@ -484,7 +485,11 @@ fn demux_read(
     } else {
         (&sc.seq[keep.clone()], &sc.qual[keep.clone()])
     };
-    let class: &[u8] = if call.full { b":full" } else { b":partial" };
+    let class: &[u8] = match call.class() {
+        1 => b":full",
+        2 => b":open",
+        _ => b":partial",
+    };
     push_record(&mut sc.raws[bin], prefix, id, class, &sc.comment, seq, qual);
     sc.counts[bin].0 += 1;
     sc.counts[bin].1 += keep.len() as u64;
@@ -1411,7 +1416,7 @@ pub fn write_demux_reports(
          i7_in_read\treads\tpct_of_run\tfull\tpartial\tpct_full\twritten\twritten_bases\t\
          too_short\tpartial_not_written\tperfect_index\tone_mismatch\ttwo_plus_mismatch\t\
          by_all_indexes\tby_i5_only\tby_i7_only\tadapter_3p_expected\tadapter_3p_other\t\
-         mean_insert_length\treverse_strand\tindex_mismatches\tclipped_start\tfive_prime_missing"
+         mean_insert_length\treverse_strand\tindex_mismatches\tclipped_start\tfive_prime_missing\tfull_end_anchored\topen"
     )?;
     for (s, x) in d.samples.iter().zip(&st.samples) {
         let opt = |o: &Option<String>| o.clone().unwrap_or_default();
@@ -1422,7 +1427,7 @@ pub fn write_demux_reports(
         };
         writeln!(
             f,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.1}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.1}\t{}\t{}\t{}\t{}\t{}\t{}",
             d.projects[s.project].name,
             s.id,
             s.name,
@@ -1453,7 +1458,9 @@ pub fn write_demux_reports(
             x.reverse,
             s.mismatches,
             x.clipped,
-            x.five_missing
+            x.five_missing,
+            x.end_anchored,
+            x.open
         )?;
     }
     f.flush()?;
@@ -1500,14 +1507,14 @@ pub fn write_demux_reports(
     writeln!(
         f,
         "structure\ttemplate\treverse_template\treads\tpct_of_run\tassigned\tfull\tpartial\t\
-         pct_full\treverse_strand\t{}\ti5_chance\ti7_chance\ti5_exact_alone\ti7_exact_alone",
+         pct_full\treverse_strand\t{}\ti5_chance\ti7_chance\ti5_exact_alone\ti7_exact_alone\topen",
         lead_cols.join("\t")
     )?;
     for ((s, x), fx) in d.structures.iter().zip(&st.structures).zip(&dm.fast) {
         let ch = |k: usize| fx.chance[k].map_or(String::new(), |c| format!("{c:.4}"));
         writeln!(
             f,
-            "{}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             s.name,
             s.template.text,
             s.reverse.as_ref().map_or("", |t| t.text.as_str()),
@@ -1526,7 +1533,8 @@ pub fn write_demux_reports(
             ch(0),
             ch(1),
             fx.dense[0],
-            fx.dense[1]
+            fx.dense[1],
+            x.open
         )?;
     }
     f.flush()?;
@@ -1548,7 +1556,7 @@ pub fn write_demux_reports(
     for (s, h) in d.samples.iter().zip(&st.lengths) {
         let project = &d.projects[s.project].name;
         for (kind, hs) in [("raw", &h.raw), ("trimmed", &h.trimmed)] {
-            for (class, k) in [("full", 1), ("partial", 0)] {
+            for (class, k) in [("full", 1), ("partial", 0), ("open", 2)] {
                 rows(project, &s.id, kind, class, &hs[k])?;
             }
         }

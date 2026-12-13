@@ -160,6 +160,34 @@ impl Pattern {
         best.2
     }
 
+    /// The whole pattern ending within `slack` bases of the end of `text`, with at most `k`
+    /// edits: the fewest edits, then the end closest to the text end.
+    pub fn suffix_match(&self, text: &[u8], k: u32, slack: usize) -> Option<Hit> {
+        let n = text.len();
+        let from = n.saturating_sub(self.m + k as usize + slack);
+        let mut best: Option<(u32, usize)> = None; // (edits, end)
+        Self::scan(
+            &self.fwd,
+            self.m,
+            text[from..].iter().copied(),
+            false,
+            |j, d| {
+                let end = from + j + 1;
+                if d <= k && end + slack >= n && best.is_none_or(|b| (d, n - end) < (b.0, n - b.1))
+                {
+                    best = Some((d, end));
+                }
+                true
+            },
+        );
+        let (d, end) = best?;
+        Some(Hit {
+            start: self.start_of(text, end, d),
+            end,
+            edits: d,
+        })
+    }
+
     /// Smallest edit distance of the whole pattern against any part of `text`.
     pub fn best(&self, text: &[u8]) -> u32 {
         let mut best = self.m as u32;

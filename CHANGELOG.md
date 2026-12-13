@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.4.0 (2026-12-13)
+
+What *full* means changes, and libraries with nothing added at the far end (oligo and amplicon
+pools) can keep their own last bases. Following bcl-convert, rdb-convert removes what was added
+to make a library sequenceable, splits samples, separates barcodes, and leaves the library
+itself intact. Tested on 2M reads from each of the nine SBX runs: no read changes sample
+(absent-control and decoy barcodes unchanged); only full/partial labels and trimmed ends move.
+
+### Added
+- `{keep:NAME}`, as the only element after `[ins]`: the library's own last bases (an oligo's
+  end, an amplicon's reverse primer). Found, the read is full; the sequence stays in the
+  insert. A match that only labels the read may be loose: the read ends with it (up to 5
+  bases after it) with up to 30% edits. Found inside the read at the strict rate, the read ran
+  on into another molecule (on the 8 bp EO pools ~14% of reads reaching a tag's end continue
+  into the next oligo's runway): cut right after it. A read showing only the first bases of
+  the end is partial: the insert was not seen whole.
+- `[keep:i5:N]` (or i7), right before `[ins]`: an index that identifies the read but is part
+  of the library (an amplicon's forward primer): matched like any index, written in the insert.
+  `keep:` elements are refused with `strands = "both"` and anywhere else in a template.
+- Read class *open* (`:open` on read names, `open` in `demux_samples.tsv`, `structures.tsv`
+  and `read_lengths.tsv`): the structure has nothing after `[ins]`, so whether the read reached
+  the end of the molecule cannot be known. Written whatever `partial_reads` says. Before, such
+  reads were labelled full; XOOS calls them partial (`simplex-10x`).
+- A 3' adapter that ends the read (up to 5 bases after it) is accepted with up to 30% edits
+  (15% along the insert), so damaged adapters at the read end still make full reads without
+  a looser search cutting inserts. `full_end_anchored` per sample counts these (0.4-2.5% of
+  reads). Full reads +0.1 to +3.0 points (8 bp EO pools most); raising `error_rate_3p` to
+  0.22 everywhere instead was tested and rejected: it cut real EO inserts at chance matches.
+
+### Changed
+- Full now means the whole insert was seen: the read reaches the 3' adapter or the kept end.
+- For EO and PhiX pools, `keep:` templates are the recommended form (EO pool2: 60 -> 72 bp full inserts with the
+  oligo end kept; PhiX: forward and reverse primers kept, +39 bp). Full reads under `keep`
+  are slightly fewer than with the same sequence as an adapter (EO pool2 43.7 -> 43.1%,
+  PhiX 27.8 -> 26.4%): reads ending inside the last bases are now partial.
+
 ## 0.3.7 (2026-12-12)
 
 Includes 0.3.6 (not released separately).
