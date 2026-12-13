@@ -133,11 +133,15 @@ pub const DEFAULT_MAX_INDEX_CHANCE: f64 = 0.05;
 fn six() -> usize {
     6
 }
-/// Default and largest `index_mismatches`: each sample gets the most its sheet allows, up to 2.
+/// Largest `index_mismatches` a config may set. At 2, a damaged or junk index window
+/// within 2 edits of a lone, distinct barcode gets assigned to it (measured with absent
+/// barcodes: 45-106 junk reads per barcode per 2M reads at 2, 1-2 at 1), so 2 is opt-in.
 pub const MAX_INDEX_MISMATCHES: u32 = 2;
+/// Default `index_mismatches`: each sample gets the most its sheet allows, up to 1.
+pub const DEFAULT_INDEX_MISMATCHES: u32 = 1;
 
-fn max_mismatches() -> u32 {
-    MAX_INDEX_MISMATCHES
+fn default_mismatches() -> u32 {
+    DEFAULT_INDEX_MISMATCHES
 }
 
 #[derive(Debug, Deserialize)]
@@ -170,8 +174,8 @@ struct ProjectSection {
     #[serde(default)]
     i7_orientation: Orientation,
     /// Most edits allowed per index; each sample gets less where another sample's indexes are
-    /// closer (floor((d - 1) / 2)). Default and maximum 2.
-    #[serde(default = "max_mismatches")]
+    /// closer (floor((d - 1) / 2)). Default 1, at most 2 (set explicitly).
+    #[serde(default = "default_mismatches")]
     index_mismatches: u32,
     #[serde(default)]
     index_required: IndexRequired,
@@ -813,18 +817,24 @@ mod tests {
         let close = with(
             "[projects.A]\nstructure = \"S\"\nsamples = [{ id = \"a\", i5 = \"ACGTACGT\" }, { id = \"b\", i5 = \"ACGTACGA\" }]",
         );
-        // Too close for the default 2 + 2 mismatches: both drop to 0 (one edit apart).
+        // One edit apart: both drop to 0.
         let d = Design::parse(&close, p).unwrap();
         assert!(d.samples.iter().all(|s| s.mismatches == 0));
         assert_eq!(d.notes.len(), 1);
-        // Far apart (8 edits): both keep the default 2; 3 is refused.
-        assert!(
-            Design::parse(&ok, p)
+        // Far apart (8 edits): both get the default 1, or 2 when set; 3 is refused.
+        let all = |t: &str, m: u32| {
+            Design::parse(t, p)
                 .unwrap()
                 .samples
                 .iter()
-                .all(|s| s.mismatches == 2)
+                .all(|s| s.mismatches == m)
+        };
+        assert!(all(&ok, 1));
+        let two = ok.replace(
+            "structure = \"S\"",
+            "structure = \"S\"\nindex_mismatches = 2",
         );
+        assert!(all(&two, 2));
         // Symmetric and order-free: c is 2 edits from b, which is 1 edit from a. A read of b
         // with one error can sit 1 edit from c, so c gets 0 too (not 1 because b is at 0).
         let chain = with(

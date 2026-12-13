@@ -351,7 +351,7 @@ pub fn sheets_to_toml(sheets: &[SheetInput], opts: &Options) -> Result<String> {
             body.push_str("i7_orientation = \"auto\"\n");
         }
         body.push_str(
-            "index_mismatches = 2   # the most; samples with closer indexes get less (see notes)\nsamples = [\n",
+            "index_mismatches = 1   # the most (2 allowed); samples with closer indexes get less\nsamples = [\n",
         );
         for s in samples {
             let mut parts = vec![format!("id = {}", q(&s.id))];
