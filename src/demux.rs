@@ -521,7 +521,11 @@ impl StructFast {
                     .filter_map(|(n, &si)| {
                         let s = &d.samples[si];
                         let x = s.index[k].as_ref()?;
-                        Some((n, if rev { revcomp(x) } else { x.clone() }, s.mismatches))
+                        Some((
+                            n,
+                            if rev { revcomp(x) } else { x.clone() },
+                            s.mismatches_both,
+                        ))
                     })
                     .collect();
                 let list: Vec<(usize, &[u8], u32)> = seqs
@@ -781,7 +785,25 @@ impl Demuxer {
         }
         for &(si, dist) in &dists {
             let s = &d.samples[si];
-            let ok = |k: usize| dist[k].is_some_and(|x| x <= s.mismatches);
+            // Both indexes read and within `mismatches_both` of this sample, neither closer to
+            // another sample: a two-index call, each index allowed `mismatches_both`.
+            // Otherwise each index is held to `mismatches`.
+            let pair = s.mismatches_both > s.mismatches
+                && (0..2).all(|k| {
+                    dist[k].is_some_and(|x| {
+                        x <= s.mismatches_both
+                            && !slot_matches[k]
+                                .iter()
+                                .any(|&(o, dx)| o != si && dx <= x && strong(k, dx))
+                    })
+                });
+            let allow = if pair {
+                s.mismatches_both
+            } else {
+                s.mismatches
+            };
+            let ok = |k: usize| dist[k].is_some_and(|x| x <= allow);
+            let ok1 = |k: usize| dist[k].is_some_and(|x| x <= s.mismatches);
             let has = |k: usize| s.index[k].is_some();
             let seen = |k: usize| dist[k].is_some();
             let firm = |k: usize| dist[k].is_some_and(|x| strong(k, x));
@@ -819,8 +841,8 @@ impl Demuxer {
                 (pass, [has(0) && ok(0), has(1) && ok(1)])
             };
             let (pass, used) = match s.index_required {
-                IndexRequired::I5 => (ok(0) && firm(0), [true, false]),
-                IndexRequired::I7 => (ok(1) && firm(1), [false, true]),
+                IndexRequired::I5 => (ok1(0) && firm(0), [true, false]),
+                IndexRequired::I7 => (ok1(1) && firm(1), [false, true]),
                 IndexRequired::All => {
                     let all_seen = (0..2).all(|k| !has(k) || seen(k));
                     let all_ok = (0..2).all(|k| !has(k) || ok(k));
@@ -1779,5 +1801,31 @@ samples = [
         // The adapter without a readable i7 (read ends): not assigned.
         let read = format!("{INSERT}{SRNA}GTCA");
         assert_eq!(dm.classify(read.as_bytes()).reason, Reason::StartsInInsert);
+    }
+
+    #[test]
+    fn both_indexes_agreeing_may_carry_more_edits() {
+        let tiered = Demuxer::new(r3_with(|t| {
+            t.replace(
+                "[projects.ABLG01]\n",
+                "[projects.ABLG01]\nindex_mismatches_both = 2\n",
+            )
+        }));
+        let flat = Demuxer::new(r3_with(|t| t));
+        // GEX i5 TGTTATCGTT and i7 GTCACGGGTG, each with two substitutions.
+        let (i5, i7) = ("TCTTATCGAT", "GTGACGGCTG");
+        let both = format!("CAACAA{P5}{i5}{R1}{INSERT}{SRNA}{i7}{P7RC}");
+        let c = tiered.classify(both.as_bytes());
+        assert_eq!(c.reason, Reason::Assigned);
+        assert_eq!(tiered.design.samples[c.sample.unwrap()].id, "ABLG01_GEX");
+        assert_eq!(c.dist, 4);
+        assert_ne!(flat.classify(both.as_bytes()).reason, Reason::Assigned);
+        // One index alone (the read ends before i7; a rescued read has only i7): 1 edit only.
+        let i5_only = format!("CAACAA{P5}{i5}{R1}{INSERT}");
+        assert_ne!(tiered.classify(i5_only.as_bytes()).reason, Reason::Assigned);
+        let i7_only = format!("{INSERT}{SRNA}{i7}{P7RC}");
+        assert_ne!(tiered.classify(i7_only.as_bytes()).reason, Reason::Assigned);
+        let one_edit = format!("{INSERT}{SRNA}GTGACGGGTG{P7RC}");
+        assert_eq!(tiered.classify(one_edit.as_bytes()).reason, Reason::Assigned);
     }
 }

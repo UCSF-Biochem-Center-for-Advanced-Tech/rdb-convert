@@ -168,6 +168,9 @@ struct ProjectSection {
     i7_orientation: Orientation,
     #[serde(default = "one")]
     index_mismatches: u32,
+    /// Edits allowed per index when both of a sample's indexes are read and agree (default:
+    /// `index_mismatches`). A call resting on one index keeps `index_mismatches`.
+    index_mismatches_both: Option<u32>,
     #[serde(default)]
     index_required: IndexRequired,
     partial_reads: Option<PartialReads>,
@@ -206,6 +209,7 @@ pub struct Project {
     pub structure: usize,
     pub index_required: IndexRequired,
     pub mismatches: u32,
+    pub mismatches_both: u32,
     pub partial_reads: PartialReads,
     /// Write the insert only (true) or the whole read (false).
     pub trim: bool,
@@ -235,7 +239,11 @@ pub struct Sample {
     /// both samples' mismatch allowance on it)?
     pub alone_on: [bool; 2],
     pub adapter_3p: Option<String>,
+    /// Edits allowed in an index the call rests on alone.
     pub mismatches: u32,
+    /// Edits allowed in each index when both are read and agree (>= `mismatches`; equal for
+    /// samples with one index).
+    pub mismatches_both: u32,
     pub index_required: IndexRequired,
     pub partial_reads: PartialReads,
     /// Write the insert only (true) or the whole read (false); the project's setting.
@@ -473,6 +481,13 @@ impl Design {
                 p.index_mismatches <= 3,
                 "project {pname}: index_mismatches 0-3"
             );
+            if let Some(b) = p.index_mismatches_both {
+                ensure!(
+                    (p.index_mismatches..=3).contains(&b),
+                    "project {pname}: index_mismatches_both {b}: from index_mismatches ({}) to 3",
+                    p.index_mismatches
+                );
+            }
             let si = proj_struct[pname];
             let tmpl = &structures[si].template;
             let slots = tmpl.slots();
@@ -524,6 +539,7 @@ impl Design {
                 structure: si,
                 index_required: p.index_required,
                 mismatches: p.index_mismatches,
+                mismatches_both: p.index_mismatches_both.unwrap_or(p.index_mismatches),
                 partial_reads: p.partial_reads.unwrap_or(f.run.partial_reads),
                 trim,
                 orientation,
@@ -606,6 +622,7 @@ impl Design {
                     );
                 }
                 structures[si].samples.push(samples.len());
+                let dual = index[0].is_some() && index[1].is_some();
                 samples.push(Sample {
                     id: e.id.clone(),
                     name: e.name.clone().unwrap_or_else(|| e.id.clone()),
@@ -625,6 +642,11 @@ impl Design {
                     alone_on: [true, true],
                     adapter_3p: e.adapter_3p.clone(),
                     mismatches: p.index_mismatches,
+                    mismatches_both: if dual {
+                        p.index_mismatches_both.unwrap_or(p.index_mismatches)
+                    } else {
+                        p.index_mismatches
+                    },
                     index_required: p.index_required,
                     partial_reads: p.partial_reads.unwrap_or(f.run.partial_reads),
                     trim,
@@ -644,38 +666,58 @@ impl Design {
                     (Some(x), Some(y)) => Some(edit_distance(x, y, cap)),
                     _ => None,
                 };
-            loop {
-                let mut changed = false;
-                for (n, &a) in st.samples.iter().enumerate() {
-                    for &b in &st.samples[n + 1..] {
-                        let (sa, sb) = (&samples[a], &samples[b]);
-                        let cap = sa.mismatches + sb.mismatches;
-                        let used: Vec<usize> = (0..2).filter(|&k| sa.index[k].is_some()).collect();
-                        let ds: Vec<Option<u32>> =
-                            used.iter().map(|&k| dist(sa, sb, k, cap)).collect();
-                        if !ds.iter().all(|d| d.is_some_and(|d| d <= cap)) {
-                            continue;
-                        }
-                        let far = ds.iter().flatten().copied().max().unwrap_or(0);
-                        ensure!(
-                            far > 0,
-                            "samples {} and {} (structure {}) have the same indexes",
-                            sa.id,
-                            sb.id,
-                            st.name
-                        );
-                        let m = (far - 1) / 2;
-                        for x in [a, b] {
-                            if samples[x].mismatches > m {
-                                samples[x].mismatches = m;
-                                changed = true;
+            // Once for single-index calls, once for calls where both indexes agree.
+            for both in [false, true] {
+                let get = |s: &Sample| {
+                    if both {
+                        s.mismatches_both
+                    } else {
+                        s.mismatches
+                    }
+                };
+                loop {
+                    let mut changed = false;
+                    for (n, &a) in st.samples.iter().enumerate() {
+                        for &b in &st.samples[n + 1..] {
+                            let (sa, sb) = (&samples[a], &samples[b]);
+                            let cap = get(sa) + get(sb);
+                            let used: Vec<usize> =
+                                (0..2).filter(|&k| sa.index[k].is_some()).collect();
+                            let ds: Vec<Option<u32>> =
+                                used.iter().map(|&k| dist(sa, sb, k, cap)).collect();
+                            if !ds.iter().all(|d| d.is_some_and(|d| d <= cap)) {
+                                continue;
+                            }
+                            let far = ds.iter().flatten().copied().max().unwrap_or(0);
+                            ensure!(
+                                far > 0,
+                                "samples {} and {} (structure {}) have the same indexes",
+                                sa.id,
+                                sb.id,
+                                st.name
+                            );
+                            let m = (far - 1) / 2;
+                            for x in [a, b] {
+                                let v = if both {
+                                    &mut samples[x].mismatches_both
+                                } else {
+                                    &mut samples[x].mismatches
+                                };
+                                if *v > m {
+                                    *v = m;
+                                    changed = true;
+                                }
                             }
                         }
                     }
+                    if !changed {
+                        break;
+                    }
                 }
-                if !changed {
-                    break;
-                }
+            }
+            for &a in &st.samples {
+                let s = &mut samples[a];
+                s.mismatches_both = s.mismatches_both.max(s.mismatches);
             }
             for &a in &st.samples {
                 let p = &projects[samples[a].project];
@@ -684,6 +726,15 @@ impl Design {
                         "sample {} ({}): index_mismatches {} -> {}: an index of another sample \
                          is too close",
                         samples[a].id, p.name, p.mismatches, samples[a].mismatches
+                    ));
+                }
+                let want = p.mismatches_both;
+                if samples[a].mismatches_both < want && samples[a].index.iter().all(|x| x.is_some())
+                {
+                    notes.push(format!(
+                        "sample {} ({}): index_mismatches_both {} -> {}: an index pair of another \
+                         sample is too close",
+                        samples[a].id, p.name, want, samples[a].mismatches_both
                     ));
                 }
             }
