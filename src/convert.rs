@@ -393,7 +393,41 @@ fn demux_read(
             stats.undetermined_too_short += 1;
             return (0, 1);
         }
-        push_record(&mut sc.raws[0], prefix, id, b"", b"", &sc.seq, &sc.qual);
+        // Why it is here (`:no_index_match`, ...), and the index windows read, bcl-convert
+        // style (`1:N:0:{i7}+{i5}`, N where a slot was not read), when a structure was found.
+        sc.rseq.clear();
+        sc.rseq.push(b':');
+        sc.rseq.extend_from_slice(call.reason.name().as_bytes());
+        sc.comment.clear();
+        if let Some(st) = call.structure {
+            sc.comment.extend_from_slice(b"1:N:0:");
+            for (n, k) in [1usize, 0].into_iter().enumerate() {
+                if n == 1 {
+                    sc.comment.push(b'+');
+                }
+                match call.idx[k].clone() {
+                    Some(r) => sc.comment.extend_from_slice(
+                        &sc.seq[r.start.min(sc.seq.len())..r.end.min(sc.seq.len())],
+                    ),
+                    None => sc.comment.push(b'N'),
+                }
+            }
+            sc.comment.extend_from_slice(b" st:");
+            sc.comment
+                .extend_from_slice(d.structures[st].name.as_bytes());
+            if call.reverse {
+                sc.comment.extend_from_slice(b":rev");
+            }
+        }
+        push_record(
+            &mut sc.raws[0],
+            prefix,
+            id,
+            &sc.rseq,
+            &sc.comment,
+            &sc.seq,
+            &sc.qual,
+        );
         sc.counts[0].0 += 1;
         sc.counts[0].1 += sc.seq.len() as u64;
         stats.undetermined_written += 1;
@@ -1377,7 +1411,7 @@ pub fn write_demux_reports(
          i7_in_read\treads\tpct_of_run\tfull\tpartial\tpct_full\twritten\twritten_bases\t\
          too_short\tpartial_not_written\tperfect_index\tone_mismatch\ttwo_plus_mismatch\t\
          by_all_indexes\tby_i5_only\tby_i7_only\tadapter_3p_expected\tadapter_3p_other\t\
-         mean_insert_length\treverse_strand"
+         mean_insert_length\treverse_strand\tindex_mismatches\tclipped_start\tfive_prime_missing"
     )?;
     for (s, x) in d.samples.iter().zip(&st.samples) {
         let opt = |o: &Option<String>| o.clone().unwrap_or_default();
@@ -1388,7 +1422,7 @@ pub fn write_demux_reports(
         };
         writeln!(
             f,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.1}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.1}\t{}\t{}\t{}\t{}",
             d.projects[s.project].name,
             s.id,
             s.name,
@@ -1416,7 +1450,10 @@ pub fn write_demux_reports(
             x.adapter_expected,
             x.adapter_other,
             pct(x.insert_bases, x.reads),
-            x.reverse
+            x.reverse,
+            s.mismatches,
+            x.clipped,
+            x.five_missing
         )?;
     }
     f.flush()?;
@@ -1463,13 +1500,14 @@ pub fn write_demux_reports(
     writeln!(
         f,
         "structure\ttemplate\treverse_template\treads\tpct_of_run\tassigned\tfull\tpartial\t\
-         pct_full\treverse_strand\t{}",
+         pct_full\treverse_strand\t{}\ti5_chance\ti7_chance\ti5_exact_alone\ti7_exact_alone",
         lead_cols.join("\t")
     )?;
-    for (s, x) in d.structures.iter().zip(&st.structures) {
+    for ((s, x), fx) in d.structures.iter().zip(&st.structures).zip(&dm.fast) {
+        let ch = |k: usize| fx.chance[k].map_or(String::new(), |c| format!("{c:.4}"));
         writeln!(
             f,
-            "{}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{:.4}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{}\t{}\t{}\t{}",
             s.name,
             s.template.text,
             s.reverse.as_ref().map_or("", |t| t.text.as_str()),
@@ -1484,14 +1522,21 @@ pub fn write_demux_reports(
                 .iter()
                 .map(|v| v.to_string())
                 .collect::<Vec<_>>()
-                .join("\t")
+                .join("\t"),
+            ch(0),
+            ch(1),
+            fx.dense[0],
+            fx.dense[1]
         )?;
     }
     f.flush()?;
 
     // 1 bp read-length histograms of every classified read (before length filters); zero rows omitted.
     let mut f = BufWriter::new(File::create(rep.join("read_lengths.tsv"))?);
-    writeln!(f, "project\tsample_id\tlength_kind\tread_class\tlength\treads")?;
+    writeln!(
+        f,
+        "project\tsample_id\tlength_kind\tread_class\tlength\treads"
+    )?;
     let mut rows = |project: &str, id: &str, kind: &str, class: &str, v: &[u64]| -> Result<()> {
         for (len, n) in v.iter().enumerate() {
             if *n > 0 {
@@ -1508,7 +1553,13 @@ pub fn write_demux_reports(
             }
         }
     }
-    rows("", "Undetermined", "raw", "all", &st.lengths[d.samples.len()].raw[0])?;
+    rows(
+        "",
+        "Undetermined",
+        "raw",
+        "all",
+        &st.lengths[d.samples.len()].raw[0],
+    )?;
     drop(rows);
     f.flush()?;
 
@@ -1519,20 +1570,32 @@ pub fn write_demux_reports(
     )?;
     for p in &d.projects {
         for (k, slot) in [(0, "i5"), (1, "i7")] {
-            if !d.samples.iter().any(|s| d.projects[s.project].name == p.name && s.index[k].is_some()) {
+            if !d
+                .samples
+                .iter()
+                .any(|s| d.projects[s.project].name == p.name && s.index[k].is_some())
+            {
                 continue;
             }
             let v = dm.votes.iter().find(|v| {
                 d.projects[v.project].name == p.name && crate::config::slot_ix(v.slot) == k
             });
             let (n, a, r) = v.map_or((String::new(), String::new(), String::new()), |v| {
-                (v.reads.to_string(), v.as_written.to_string(), v.revcomp.to_string())
+                (
+                    v.reads.to_string(),
+                    v.as_written.to_string(),
+                    v.revcomp.to_string(),
+                )
             });
             writeln!(
                 f,
                 "{}\t{slot}\t{}\t{}\t{n}\t{a}\t{r}",
                 p.name,
-                if p.auto[k] { "auto" } else { p.orientation[k].name() },
+                if p.auto[k] {
+                    "auto"
+                } else {
+                    p.orientation[k].name()
+                },
                 match v {
                     Some(v) if v.fallback => "as_written (too few reads to tell)",
                     _ => p.orientation[k].name(),
@@ -1632,7 +1695,8 @@ fn read_fastq_batches(
                 "{}: sequence and quality lengths differ after {reads} reads",
                 path.display()
             );
-            b.recs.push((name_end as u32, seq_end as u32, qual_end as u32));
+            b.recs
+                .push((name_end as u32, seq_end as u32, qual_end as u32));
             reads += 1;
         }
         if b.recs.is_empty() {
@@ -1690,7 +1754,12 @@ fn demux_fastq_batch(
             }
             None => raw.clone(),
         };
-        pieces.push((bin * plan.n_groups + group, bytes, sc.counts[bin].0, sc.counts[bin].1));
+        pieces.push((
+            bin * plan.n_groups + group,
+            bytes,
+            sc.counts[bin].0,
+            sc.counts[bin].1,
+        ));
     }
     Ok(FqDone {
         file: b.file,

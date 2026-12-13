@@ -3,6 +3,7 @@ pub mod bgzf;
 pub mod config;
 pub mod convert;
 pub mod demux;
+pub mod fastidx;
 pub mod rdb;
 pub mod run;
 pub mod sheet;

@@ -1,5 +1,62 @@
 # Changelog
 
+## 0.3.7 (2026-12-12)
+
+Includes 0.3.6 (not released separately).
+
+Lessons from rerunning all nine SBX runs with 0.3.5. Compared with 0.3.5 on 2M reads from
+each run (8 RDBs x 250k), same configs: reads assigned +3.4 to +3.6 (PhiX ladders), +2.5 (R3),
++14.1 (R4 10x Flex), +0.9 (8 bp EO pools), +0.2 (12 bp EO pool2); full reads up in every run.
+Absent-control barcodes (EO pool2) gained no reads.
+
+### Added
+- Reads starting inside the first 5' constant (SBX reads often begin a few bases into the
+  runway): its longest suffix (5+ bases, one edit per 6) is accepted at the read start, when
+  it is the only required 5' constant. `clipped_start` per sample.
+- `rescue_3p` (`[run]` and per structure, default `true`): reads with no 5' side are placed
+  from the 3' adapter and assigned by the index after it, when that index names one sample.
+  `five_prime_missing` per sample. The index window between the adapter and P7 may be a
+  few bases off its length (SBX insertions and deletions).
+- Finer reasons for reads with no 5' side: `ends_in_5p_adapter`, `starts_in_insert`,
+  `low_complexity` (and `no_structure` for the rest).
+- `index_mismatches` per sample in `demux_samples.tsv`.
+- Undetermined reads carry their reason on the read name (`@id:no_index_match`) and, when a
+  structure was found, the index windows read and the structure (`1:N:0:{i7}+{i5} st:NAME`).
+
+### Changed
+- `index_mismatches` is now the most a sample may get (default 1, at most 2; 3 is refused):
+  each sample gets floor((d - 1) / 2) edits, d its distance to the nearest other sample, up
+  to that value (one note per project lists the spread), instead of one value for the sheet
+  or refusing it. The 8 bp EO pools (12 tags at 1, 12 at 0) with a wider lead (`[lead:0-40]`)
+  and 3 edits on the tail constant: 20.5 -> 26.8% (10-27), 19.3 -> 25.1% (11-04), 21.7 ->
+  28.5% (11-09). 2 is opt-in: with barcodes absent from the pool it assigned 45-106 junk reads
+  per barcode per 2M reads (1-2 at 1), mostly calls resting on one index.
+- The dense-slot rule (0.3.6) applies only to samples with two indexes: on single-index
+  sheets every call rests on one index by design. Without this 12.5% of EO pool2 12-09
+  reads (1-2 mismatches, barcodes 5+ apart, slot chance 6.7%) went to `index_missing`.
+  Clipped and rescued reads need an exact index on a dense slot.
+
+### Cost
+- About 20% more CPU on runs with many reads lacking a 5' side (R4: 86 -> 103 CPU-s per
+  16M reads vs 0.3.6), from searching their 3' end.
+
+## 0.3.6 (2026-12-11)
+
+### Added
+- Large sample sheets no longer slow demultiplexing. Every index's edit neighbours are
+  precomputed per structure, so a read costs a fixed number of hash lookups instead of an
+  edit-distance search per sample. Results are identical (checked byte-for-byte with 14, 64,
+  384 and 1,014 samples); windows with N, and tables over 6 M entries, use the per-sample
+  search. 6 M CAT02 reads, 32 threads: 1,014 samples 646 -> 55 CPU-s (22.3 -> 4.1 s wall).
+- Dense index slots (`[run] max_index_chance`, default 0.05): when more than that share of
+  random index windows matches some sample, a call resting on one index needs it exact and a
+  match with an edit to another sample does not make a conflict. On CAT02 with 370 decoy
+  samples, reads assigned to nonexistent samples fell from 1.76% to 0.05% (one-index reads
+  with an edit go to `index_missing` instead). The chance per slot is printed at startup and
+  reported in `structures.tsv` (`i5_chance`, `i7_chance`, `i5_exact_alone`, `i7_exact_alone`).
+
+Output for sheets with no dense slot is byte-identical to 0.3.5 (R3, CAT02).
+
 ## 0.3.5 (2026-12-10)
 
 ### Added

@@ -46,6 +46,29 @@ pub struct Constant {
     pub max_edits: u32,
     /// Edits given in the template (`{NAME~K}`), kept when the template is reversed.
     pub fixed_k: Option<u32>,
+    /// First 5' constant only: its suffixes, longest first, with the edits each may carry
+    /// (one per 6 bases), for reads that start inside it (see [`MIN_CLIP`]).
+    pub clips: Vec<(Pattern, u32)>,
+}
+
+/// Shortest suffix of the first 5' constant accepted at the very start of a read. SBX reads
+/// often begin a few bases into the runway or adapter; the index after it still decides.
+pub const MIN_CLIP: usize = 5;
+
+impl Constant {
+    fn make_clips(&mut self) {
+        let m = self.pattern.len();
+        let seq = self.pattern.seq.clone();
+        self.clips = (MIN_CLIP..m)
+            .rev()
+            .map(|l| {
+                // One edit per 6 bases (a random read start rarely matches that well), never
+                // more than the whole constant may carry.
+                let k = ((l / 6) as u32).min(self.max_edits);
+                (Pattern::new(&seq[m - l..]), k)
+            })
+            .collect();
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -168,13 +191,14 @@ impl Template {
             }
         }
         ensure!(seen_insert, "template has no [ins]");
-        let t = Template {
+        let mut t = Template {
             text: text.to_string(),
             five,
             three,
             rates,
         };
         t.check()?;
+        t.prepare_clips();
         Ok(t)
     }
 
@@ -197,6 +221,7 @@ impl Template {
                                 }),
                                 pattern: Pattern::new(&seq),
                                 fixed_k: a.fixed_k,
+                                clips: Vec::new(),
                             }
                         })
                         .collect(),
@@ -214,7 +239,12 @@ impl Template {
         if let Some(l @ Element::Lead { .. }) = self.five.first() {
             five.push(l.clone());
         }
-        five.extend(self.three.iter().rev().map(|e| flip(e, self.rates.five, false)));
+        five.extend(
+            self.three
+                .iter()
+                .rev()
+                .map(|e| flip(e, self.rates.five, false)),
+        );
         let three: Vec<Element> = self
             .five
             .iter()
@@ -225,7 +255,7 @@ impl Template {
         let mut words: Vec<String> = five.iter().map(render).collect();
         words.push("[ins]".into());
         words.extend(three.iter().map(render));
-        let t = Template {
+        let mut t = Template {
             text: words.join(" "),
             five,
             three,
@@ -233,7 +263,44 @@ impl Template {
         };
         t.check()
             .with_context(|| format!("reversed template {}", t.text))?;
+        t.prepare_clips();
         Ok(t)
+    }
+
+    /// Prepare the first 5' constant for reads that start inside it, when it is the only
+    /// required 5' constant (runway-anchored designs). With a second one, a damaged first
+    /// constant is placed from it instead (one landmark), and clipping would only cost time.
+    fn prepare_clips(&mut self) {
+        let required = self
+            .five
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    Element::Fixed {
+                        optional: false,
+                        ..
+                    }
+                )
+            })
+            .count();
+        if required != 1 {
+            return;
+        }
+        if let Some(Element::Fixed { alts, .. }) = self
+            .five
+            .iter_mut()
+            .find(|e| !matches!(e, Element::Lead { .. }))
+        {
+            alts.iter_mut().for_each(Constant::make_clips);
+        }
+    }
+
+    /// Does the template carry an index after the insert (read even when the 5' end is lost)?
+    pub fn has_three_index(&self) -> bool {
+        self.three
+            .iter()
+            .any(|e| matches!(e, Element::Index { .. }))
     }
 
     /// Rules the matcher relies on.
@@ -342,6 +409,7 @@ fn parse_constant(tok: &str, constants: &IndexMap<String, String>, rate: f64) ->
         pattern: Pattern::new(seq.as_bytes()),
         max_edits: k.unwrap_or_else(|| (seq.len() as f64 * rate).round() as u32),
         fixed_k: k,
+        clips: Vec::new(),
     })
 }
 
@@ -355,7 +423,10 @@ pub fn builtin_constants() -> IndexMap<String, String> {
         ("SmallRNA_R2", "TGGAATTCTCGGGTGCCAAGGAACTCCAGTCAC"),
         ("NexteraR1", "TCGTCGGCAGCGTCAGATGTGTATAAGAGACAG"),
         // Single-index TruSeq universal adapter: P5 runs straight into Read 1 (sharing ACAC).
-        ("TruSeq_P5R1", "AATGATACGGCGACCACCGAGATCTACACTCTTTCCCTACACGACGCTCTTCCGATCT"),
+        (
+            "TruSeq_P5R1",
+            "AATGATACGGCGACCACCGAGATCTACACTCTTTCCCTACACGACGCTCTTCCGATCT",
+        ),
         // TruSeq Small RNA 5' adapter (RA5), right after P5.
         ("SmallRNA_5p", "GTTCAGAGTTCTACAGTCCGACGATC"),
         ("Nextera_3p", "CTGTCTCTTATACACATCTCCGAGCCCACGAGAC"),
@@ -475,7 +546,11 @@ mod tests {
             _ => panic!(),
         }
         // Nothing after the insert: cannot be read from the other end.
-        let liu = Template::parse("{P5} [i5:8] {LiuR1} [ins]", &consts(), ErrorRates::default());
+        let liu = Template::parse(
+            "{P5} [i5:8] {LiuR1} [ins]",
+            &consts(),
+            ErrorRates::default(),
+        );
         assert!(liu.unwrap().reversed().is_err());
     }
 
@@ -488,7 +563,8 @@ mod tests {
                 ErrorRates::default(),
             )
             .unwrap_or_else(|e| panic!("{name}: {e}"));
-            t.reversed().unwrap_or_else(|e| panic!("{name} reversed: {e}"));
+            t.reversed()
+                .unwrap_or_else(|e| panic!("{name} reversed: {e}"));
         }
     }
 
@@ -499,7 +575,8 @@ mod tests {
         assert!(Template::parse("[i5:8] {P5} [ins]", &c, ErrorRates::default()).is_err()); // unanchored index
         // An index right after the insert is placed back from the constant after it (native
         // SBX sample ids); without such a constant it cannot be placed.
-        let t = Template::parse("{P5} [i5:8] [ins] [i7:8] {P7rc}", &c, ErrorRates::default()).unwrap();
+        let t =
+            Template::parse("{P5} [i5:8] [ins] [i7:8] {P7rc}", &c, ErrorRates::default()).unwrap();
         assert_eq!(t.three_anchor(), Some((1, 8)));
         assert!(t.reversed().is_ok());
         assert!(Template::parse("{P5} [ins] [i7:8]", &c, ErrorRates::default()).is_err());

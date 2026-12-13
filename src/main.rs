@@ -5,11 +5,12 @@ use std::time::Instant;
 
 use rdb_convert::config::{Design, slot_ix};
 use rdb_convert::convert::{
-    Layout, Options, RunInfo, Threads, convert, convert_fastq, prepare_output, write_demux_reports, write_reports,
+    Layout, Options, RunInfo, Threads, convert, convert_fastq, prepare_output, write_demux_reports,
+    write_reports,
 };
 use rdb_convert::demux::Demuxer;
-use rdb_convert::rdb::{PLACEHOLDER_FIELDS, run_name_fields};
 use rdb_convert::rdb::RdbReader;
+use rdb_convert::rdb::{PLACEHOLDER_FIELDS, run_name_fields};
 use rdb_convert::run::{Naming, RdbInput, discover, is_fastq, read_summary};
 
 /// Convert a Roche SBX simplex run (RDB files) to FASTQ, bcl-convert style.
@@ -83,7 +84,10 @@ fn main() -> Result<()> {
         // --check validates a config before the run exists: a missing run folder is not an error.
         ([], Some(d)) if cli.check && d.input.as_ref().is_none_or(|p| !p.exists()) => {
             if let Some(p) = &d.input {
-                eprintln!("note: run.input {} not found; checking the config alone", p.display());
+                eprintln!(
+                    "note: run.input {} not found; checking the config alone",
+                    p.display()
+                );
             }
             Vec::new()
         }
@@ -146,6 +150,12 @@ fn main() -> Result<()> {
         Some(d) => Some(Demuxer::new(d)),
         None => None,
     };
+    if let Some(dm) = &demuxer {
+        for n in &dm.design.notes {
+            eprintln!("note: {n}");
+        }
+        print_index_chance(dm);
+    }
     if cli.check {
         print_design(&demuxer.as_ref().unwrap().design);
         return Ok(());
@@ -291,7 +301,9 @@ fn sample_reads(inputs: &[RdbInput], n: usize) -> Result<Vec<Vec<u8>>> {
             use std::io::BufRead;
             let f = std::fs::File::open(&input.path)?;
             let mut rd: Box<dyn BufRead> = if input.path.extension().is_some_and(|e| e == "gz") {
-                Box::new(std::io::BufReader::new(flate2::read::MultiGzDecoder::new(f)))
+                Box::new(std::io::BufReader::new(flate2::read::MultiGzDecoder::new(
+                    f,
+                )))
             } else {
                 Box::new(std::io::BufReader::new(f))
             };
@@ -324,6 +336,37 @@ fn sample_reads(inputs: &[RdbInput], n: usize) -> Result<Vec<Vec<u8>>> {
     Ok(reads)
 }
 
+/// How often a random index window matches some sample, per structure and slot.
+fn print_index_chance(dm: &Demuxer) {
+    for (s, fx) in dm.design.structures.iter().zip(&dm.fast) {
+        let part = |k: usize, name: &str| {
+            fx.chance[k].map(|c| {
+                format!(
+                    "{name} {:.2}%{}",
+                    100.0 * c,
+                    if fx.dense[k] {
+                        " (dense: one-index calls need it exact)"
+                    } else {
+                        ""
+                    }
+                )
+            })
+        };
+        let parts: Vec<String> = [part(0, "i5"), part(1, "i7")]
+            .into_iter()
+            .flatten()
+            .collect();
+        if !parts.is_empty() {
+            eprintln!(
+                "{}: random index windows matching a sample: {} (limit {:.2}%)",
+                s.name,
+                parts.join(", "),
+                100.0 * dm.design.max_index_chance
+            );
+        }
+    }
+}
+
 fn print_design(d: &Design) {
     println!("config {}", d.source.display());
     for s in &d.structures {
@@ -337,7 +380,11 @@ fn print_design(d: &Design) {
     }
     for (pi, p) in d.projects.iter().enumerate() {
         let o = |k: usize| {
-            if !d.samples.iter().any(|s| s.project == pi && s.index[k].is_some()) {
+            if !d
+                .samples
+                .iter()
+                .any(|s| s.project == pi && s.index[k].is_some())
+            {
                 return "-".to_string();
             }
             let used = if d.unresolved && p.auto[k] {

@@ -172,6 +172,29 @@ impl Pattern {
 
     /// Longest prefix of the pattern, at least `min` bases long, that the text ends with,
     /// allowing one mismatch per 10 bases (none below 10). Returns the prefix length.
+    /// The whole pattern aligned to the start of `text` (anchored there, free end) with at
+    /// most `k` edits: (end in text, edits), the fewest edits and then the end closest to the
+    /// pattern length.
+    pub fn prefix_match(&self, text: &[u8], k: u32) -> Option<(usize, u32)> {
+        let n = text.len().min(self.m + k as usize);
+        let mut best: Option<(u32, usize, usize)> = None;
+        Self::scan(
+            &self.fwd,
+            self.m,
+            text[..n].iter().copied(),
+            true,
+            |j, d| {
+                let len = j + 1;
+                let key = (d, len.abs_diff(self.m));
+                if d <= k && best.is_none_or(|b| key < (b.0, b.1)) {
+                    best = Some((d, key.1, len));
+                }
+                true
+            },
+        );
+        best.map(|(d, _, len)| (len, d))
+    }
+
     pub fn end_overlap(&self, text: &[u8], min: usize) -> Option<usize> {
         let max = self.m.min(text.len());
         (min.max(1)..=max).rev().find(|&k| {
