@@ -5,7 +5,7 @@
 Includes 0.3.6 (not released separately).
 
 Lessons from rerunning all nine SBX runs with 0.3.5. Compared with 0.3.5 on 2M reads from
-each run (8 RDBs x 250k), same configs: reads assigned +3.4 to +3.6 (PhiX ladders), +2.4 (R3),
+each run (8 RDBs x 250k), same configs: reads assigned +3.4 to +3.6 (PhiX ladders), +2.5 (R3),
 +14.1 (R4 10x Flex), +0.9 (8 bp EO pools), +0.2 (12 bp EO pool2); full reads up in every run.
 Absent-control barcodes (EO pool2) gained no reads.
 
