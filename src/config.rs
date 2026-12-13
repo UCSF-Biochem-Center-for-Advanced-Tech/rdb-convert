@@ -133,8 +133,11 @@ pub const DEFAULT_MAX_INDEX_CHANCE: f64 = 0.05;
 fn six() -> usize {
     6
 }
-fn one() -> u32 {
-    1
+/// Default and largest `index_mismatches`: each sample gets the most its sheet allows, up to 2.
+pub const MAX_INDEX_MISMATCHES: u32 = 2;
+
+fn max_mismatches() -> u32 {
+    MAX_INDEX_MISMATCHES
 }
 
 #[derive(Debug, Deserialize)]
@@ -166,7 +169,9 @@ struct ProjectSection {
     i5_orientation: Orientation,
     #[serde(default)]
     i7_orientation: Orientation,
-    #[serde(default = "one")]
+    /// Most edits allowed per index; each sample gets less where another sample's indexes are
+    /// closer (floor((d - 1) / 2)). Default and maximum 2.
+    #[serde(default = "max_mismatches")]
     index_mismatches: u32,
     #[serde(default)]
     index_required: IndexRequired,
@@ -470,8 +475,9 @@ impl Design {
             );
             ensure!(!p.samples.is_empty(), "project {pname} has no samples");
             ensure!(
-                p.index_mismatches <= 3,
-                "project {pname}: index_mismatches 0-3"
+                p.index_mismatches <= MAX_INDEX_MISMATCHES,
+                "project {pname}: index_mismatches 0-{MAX_INDEX_MISMATCHES} (the most a sample \
+                 gets; samples whose indexes are closer get less automatically)"
             );
             let si = proj_struct[pname];
             let tmpl = &structures[si].template;
@@ -677,13 +683,24 @@ impl Design {
                     break;
                 }
             }
-            for &a in &st.samples {
-                let p = &projects[samples[a].project];
-                if samples[a].mismatches < p.mismatches {
+            // One line per project whose samples did not all get its index_mismatches.
+            for (pi, p) in projects.iter().enumerate() {
+                let mut by = [0usize; MAX_INDEX_MISMATCHES as usize + 1];
+                for &a in st.samples.iter().filter(|&&a| samples[a].project == pi) {
+                    by[samples[a].mismatches as usize] += 1;
+                }
+                if by[..p.mismatches as usize].iter().any(|&n| n > 0) {
+                    let parts: Vec<String> = (0..=p.mismatches as usize)
+                        .rev()
+                        .filter(|&m| by[m] > 0)
+                        .map(|m| format!("{m} for {} samples", by[m]))
+                        .collect();
                     notes.push(format!(
-                        "sample {} ({}): index_mismatches {} -> {}: an index of another sample \
-                         is too close",
-                        samples[a].id, p.name, p.mismatches, samples[a].mismatches
+                        "project {}: index mismatches per sample, from the distance to the \
+                         nearest other sample (at most {}): {}",
+                        p.name,
+                        p.mismatches,
+                        parts.join(", ")
                     ));
                 }
             }
@@ -797,10 +814,23 @@ mod tests {
         let close = with(
             "[projects.A]\nstructure = \"S\"\nsamples = [{ id = \"a\", i5 = \"ACGTACGT\" }, { id = \"b\", i5 = \"ACGTACGA\" }]",
         );
-        // Too close for 1 + 1 mismatches: both drop to 0 (one edit apart).
+        // Too close for the default 2 + 2 mismatches: both drop to 0 (one edit apart).
         let d = Design::parse(&close, p).unwrap();
         assert!(d.samples.iter().all(|s| s.mismatches == 0));
-        assert_eq!(d.notes.len(), 2);
+        assert_eq!(d.notes.len(), 1);
+        // Far apart (8 edits): both keep the default 2; 3 is refused.
+        assert!(
+            Design::parse(&ok, p)
+                .unwrap()
+                .samples
+                .iter()
+                .all(|s| s.mismatches == 2)
+        );
+        let three = ok.replace(
+            "structure = \"S\"",
+            "structure = \"S\"\nindex_mismatches = 3",
+        );
+        assert!(Design::parse(&three, p).is_err());
         let same = with(
             "[projects.A]\nstructure = \"S\"\nsamples = [{ id = \"a\", i5 = \"ACGTACGT\" }, { id = \"b\", i5 = \"ACGTACGT\" }]",
         );
